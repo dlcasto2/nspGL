@@ -290,6 +290,16 @@ static int parse_qualifiers(P *p)
     for (;;) {
         Tok *t = cur(p);
         if (t->t != TK_IDENT) break;
+        if (!strcmp(t->s, "layout")) {
+            if (p->C->version != 300) cerr(p->C, t->line, "layout requires #version 300 es");
+            p->i++; expect(p, "(");
+            if (!is_id(cur(p), "location")) cerr(p->C, t->line, "only layout(location=N) is supported");
+            p->i++; expect(p, "=");
+            Tok *v = cur(p);
+            if (v->t != TK_NUM || v->isfloat || v->num < 0 || v->num >= 16) cerr(p->C, t->line, "invalid layout location");
+            q |= Q_LAYOUT | ((int)v->num << 16);
+            p->i++; expect(p, ")"); continue;
+        }
         if (!strcmp(t->s, "const")) q |= Q_CONST;
         else if (!strcmp(t->s, "attribute")) q |= Q_ATTRIBUTE;
         else if (!strcmp(t->s, "uniform")) q |= Q_UNIFORM;

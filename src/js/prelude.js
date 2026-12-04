@@ -280,8 +280,9 @@ class HTMLCanvasElement extends HTMLElement {
   _resized() { if (this._ctx && this._ctx.__resize) this._ctx.__resize(this.width, this.height); dirty(); }
   getContext(type, attrs) {
     type = String(type).toLowerCase();
-    if (this._ctx) return (this._ctxType === type || (type.indexOf('webgl') >= 0 && this._ctxType.indexOf('webgl') >= 0)) ? this._ctx : null;
-    if (type === 'webgl' || type === 'experimental-webgl') this._ctx = N.createWebGL(this, attrs || {});
+    if (type === 'experimental-webgl') type = 'webgl';
+    if (this._ctx) return this._ctxType === type ? this._ctx : null;
+    if (type === 'webgl' || type === 'webgl2') this._ctx = N.createWebGL(this, attrs || {}, type === 'webgl2' ? 2 : 1);
     else if (type === '2d') this._ctx = N.create2D(this, attrs || {});
     else return null;
     if (this._ctx) { this._ctxType = type; dirty(); }

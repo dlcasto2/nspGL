@@ -38,6 +38,7 @@ SGL *sgl_create(int vw, int vh, int rw, int rh, int depth, int alpha)
     g->w = rw > 0 ? rw : 1; g->h = rh > 0 ? rh : 1;
     g->has_depth = depth; g->has_alpha = alpha;
     alloc_default(g);
+    g->version = 1;
     g->clear_depth = 1.0f;
     g->viewport[2] = vw; g->viewport[3] = vh;
     g->scissor[2] = vw; g->scissor[3] = vh;
@@ -84,6 +85,8 @@ void sgl_destroy(SGL *g)
     for (int i = 0; i < g->framebuffers.n; i++) free(g->framebuffers.v[i]);
     for (int i = 0; i < g->renderbuffers.n; i++) { SGLRenderbuffer *r = g->renderbuffers.v[i]; if (r) { free(r->depth); free(r->color); free(r); } }
     free(g->buffers.v); free(g->textures.v); free(g->shaders.v); free(g->programs.v); free(g->framebuffers.v); free(g->renderbuffers.v);
+    for (int i = 0; i < g->vertex_arrays.n; i++) free(g->vertex_arrays.v[i]);
+    free(g->vertex_arrays.v);
     free(g->color); free(g->depth); free(g->vcache); free(g->vdone);
     free(g);
 }
@@ -95,6 +98,14 @@ void sgl_delete_buffer(SGL *g, int id)
     SGLBuffer *b = sgl_obj(&g->buffers, id);
     if (!b) return;
     free(b->data); free(b); obj_clear(&g->buffers, id);
+    if (g->copy_read_buffer == id) g->copy_read_buffer = 0;
+    if (g->copy_write_buffer == id) g->copy_write_buffer = 0;
+    for (int k = -1; k < g->vertex_arrays.n; k++) {
+        SGLVertexArray *v = k < 0 ? &g->default_vao : g->vertex_arrays.v[k];
+        if (!v) continue;
+        if (v->element_buffer == id) v->element_buffer = 0;
+        for (int i = 0; i < SGL_MAX_ATTRIBS; i++) if (v->attr[i].buffer == id) v->attr[i].buffer = 0;
+    }
     if (g->array_buffer == id) g->array_buffer = 0;
     if (g->element_buffer == id) g->element_buffer = 0;
     for (int i = 0; i < SGL_MAX_ATTRIBS; i++) if (g->attr[i].buffer == id) g->attr[i].buffer = 0;
@@ -103,11 +114,14 @@ void sgl_bind_buffer(SGL *g, int target, int id)
 {
     if (target == GL_ARRAY_BUFFER) g->array_buffer = id;
     else if (target == GL_ELEMENT_ARRAY_BUFFER) g->element_buffer = id;
+    else if (target == GL_COPY_READ_BUFFER) g->copy_read_buffer = id;
+    else if (target == GL_COPY_WRITE_BUFFER) g->copy_write_buffer = id;
     else sgl_set_error(g, GL_INVALID_ENUM);
 }
 static SGLBuffer *bound_buf(SGL *g, int target)
 {
-    int id = target == GL_ARRAY_BUFFER ? g->array_buffer : target == GL_ELEMENT_ARRAY_BUFFER ? g->element_buffer : -1;
+    int id = target == GL_ARRAY_BUFFER ? g->array_buffer : target == GL_ELEMENT_ARRAY_BUFFER ? g->element_buffer :
+             target == GL_COPY_READ_BUFFER ? g->copy_read_buffer : target == GL_COPY_WRITE_BUFFER ? g->copy_write_buffer : -1;
     if (id < 0) { sgl_set_error(g, GL_INVALID_ENUM); return NULL; }
     SGLBuffer *b = sgl_obj(&g->buffers, id);
     if (!b) sgl_set_error(g, GL_INVALID_OPERATION);
@@ -127,8 +141,59 @@ void sgl_buffer_sub_data(SGL *g, int target, int offset, const void *data, int s
 {
     SGLBuffer *b = bound_buf(g, target);
     if (!b) return;
-    if (offset < 0 || offset + size > b->size) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (offset < 0 || size < 0 || offset > b->size || size > b->size - offset) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     memcpy(b->data + offset, data, size);
+}
+
+void sgl_copy_buffer_sub_data(SGL *g, int rt, int wt, int ro, int wo, int size)
+{
+    SGLBuffer *r = bound_buf(g, rt), *w = bound_buf(g, wt);
+    if (!r || !w) return;
+    if (ro < 0 || wo < 0 || size < 0 || ro > r->size || size > r->size - ro || wo > w->size || size > w->size - wo) {
+        sgl_set_error(g, GL_INVALID_VALUE); return;
+    }
+    if (r == w && size && ro < wo + size && wo < ro + size) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (size) memcpy(w->data + wo, r->data + ro, size);
+}
+void sgl_get_buffer_sub_data(SGL *g, int target, int offset, void *out, int size)
+{
+    SGLBuffer *b = bound_buf(g, target);
+    if (!b) return;
+    if (offset < 0 || size < 0 || offset > b->size || size > b->size - offset) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (size) memcpy(out, b->data + offset, size);
+}
+
+/* VAOs save array state and the index binding; generic values are context state. */
+int sgl_create_vertex_array(SGL *g)
+{
+    SGLVertexArray *v = calloc(1, sizeof *v);
+    if (!v) { sgl_set_error(g, 0x505); return 0; }
+    for (int i = 0; i < SGL_MAX_ATTRIBS; i++) { v->attr[i].size = 4; v->attr[i].type = GL_FLOAT; }
+    return sgl_create_obj(g, &g->vertex_arrays, v);
+}
+void sgl_bind_vertex_array(SGL *g, int id)
+{
+    SGLVertexArray *next = id ? sgl_obj(&g->vertex_arrays, id) : &g->default_vao;
+    if (!next) { sgl_set_error(g, GL_INVALID_OPERATION); return; }
+    SGLVertexArray *old = g->vertex_array ? sgl_obj(&g->vertex_arrays, g->vertex_array) : &g->default_vao;
+    memcpy(old->attr, g->attr, sizeof g->attr); old->element_buffer = g->element_buffer;
+    for (int i = 0; i < SGL_MAX_ATTRIBS; i++) {
+        float generic[4]; memcpy(generic, g->attr[i].generic, sizeof generic);
+        g->attr[i] = next->attr[i]; memcpy(g->attr[i].generic, generic, sizeof generic);
+    }
+    g->element_buffer = next->element_buffer; g->vertex_array = id;
+}
+void sgl_delete_vertex_array(SGL *g, int id)
+{
+    SGLVertexArray *v = sgl_obj(&g->vertex_arrays, id);
+    if (!v) return;
+    if (g->vertex_array == id) sgl_bind_vertex_array(g, 0);
+    free(v); obj_clear(&g->vertex_arrays, id);
+}
+void sgl_attrib_divisor(SGL *g, int i, unsigned divisor)
+{
+    if (i < 0 || i >= SGL_MAX_ATTRIBS) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    g->attr[i].divisor = divisor;
 }
 
 /* ---------------- textures ---------------- */
@@ -378,8 +443,9 @@ void sgl_compile_shader(SGL *g, int id)
     SGLShader *s = sgl_obj(&g->shaders, id);
     if (!s) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     GShader *gs = glsl_compile(s->src, s->type == GL_FRAGMENT_SHADER);
-    s->compiled = 1; s->compile_ok = gs->ok;
+    s->compiled = 1; s->compile_ok = gs->ok && !(gs->version == 300 && g->version < 2);
     free(s->log); s->log = strdup(gs->log ? gs->log : "");
+    if (gs->version == 300 && g->version < 2) { free(s->log); s->log = strdup("GLSL ES 3.00 requires a WebGL 2 context"); }
     glsl_free(gs);
 }
 void sgl_delete_shader(SGL *g, int id)
@@ -451,6 +517,8 @@ void sgl_link_program(SGL *g, int prog)
     p->f = glsl_compile(fs->src, 1);
     if (!p->v->ok || !p->f->ok) { plog(p, "shader compile failed"); plog(p, p->v->log); plog(p, p->f->log); free_prog_link(p); return; }
     GShader *V = p->v, *F = p->f;
+    if (V->version == 300 && g->version < 2) { plog(p, "GLSL ES 3.00 requires a WebGL 2 context"); free_prog_link(p); return; }
+    if (V->version != F->version) { plog(p, "shader versions must match"); free_prog_link(p); return; }
     /* varyings */
     int nv = 0, vvs[MAXV], vfs[MAXV];
     for (int i = 0; i < F->nvars; i++) {
@@ -480,6 +548,7 @@ void sgl_link_program(SGL *g, int prog)
             int cols = a->type.mat ? a->type.mat : 1;
             int bound = -1;
             for (int l = 0; l < SGL_MAX_ATTRIBS; l++) if (p->bind_names[l] && !strcmp(p->bind_names[l], a->name)) bound = l;
+            if (a->location >= 0) bound = a->location;
             if (pass == 0 && bound < 0) continue;
             if (pass == 1 && bound >= 0) continue;
             int loc = bound;
@@ -490,7 +559,11 @@ void sgl_link_program(SGL *g, int prog)
                 }
                 if (loc + cols > SGL_MAX_ATTRIBS) { plog(p, "too many attributes"); free_prog_link(p); return; }
             }
-            for (int c = 0; c < cols; c++) used |= 1 << (loc + c);
+            if (loc + cols > SGL_MAX_ATTRIBS) { plog(p, "attribute location out of range"); free_prog_link(p); return; }
+            for (int c = 0; c < cols; c++) {
+                if (used & (1 << (loc + c))) { plog(p, "overlapping attribute locations"); free_prog_link(p); return; }
+                used |= 1 << (loc + c);
+            }
             SGLAttrib *at = &p->attrs[p->nattrs++];
             snprintf(at->name, sizeof at->name, "%s", a->name);
             at->type = a->type; at->vs_off = a->off; at->loc = loc; at->gltype = gl_type_of(a->type);
@@ -755,6 +828,7 @@ typedef struct AttrFetch {
     int ncomp;         /* components of the shader attribute column */
     const float *generic;
     int enabled;
+    unsigned divisor;
 } AttrFetch;
 
 typedef struct DC {
@@ -797,6 +871,7 @@ static int prep_draw(SGL *g, DC *dc)
             f->ncomp = ncomp;
             f->generic = s->generic;
             f->enabled = s->enabled;
+            f->divisor = s->divisor;
             if (s->enabled) {
                 SGLBuffer *b = sgl_obj(&g->buffers, s->buffer);
                 if (!b) { sgl_set_error(g, GL_INVALID_OPERATION); return 0; }
@@ -855,11 +930,14 @@ static inline float fetch_comp(const AttrFetch *f, const uint8_t *p, int j)
 static void run_vs(DC *dc, int idx, float *out)
 {
     float *m = dc->vmem;
+    if (dc->vs->off_vertexid >= 0) m[dc->vs->off_vertexid] = (float)idx;
+    if (dc->vs->off_instanceid >= 0) m[dc->vs->off_instanceid] = (float)dc->g->instance;
     for (int i = 0; i < dc->nat; i++) {
         AttrFetch *f = &dc->at[i];
         float *d = m + f->vs_off;
         if (!f->enabled) { for (int j = 0; j < f->ncomp; j++) d[j] = f->generic[j]; continue; }
-        long pos = (long)f->offset + (long)idx * f->stride;
+        int index = f->divisor ? (unsigned)dc->g->instance / f->divisor : idx;
+        long long pos = (long long)f->offset + (long long)index * f->stride;
         int need = (f->norm >> 4) * f->size;
         if (idx < 0 || pos < 0 || pos + need > f->bufsize) { for (int j = 0; j < f->ncomp; j++) d[j] = j == 3; continue; }
         const uint8_t *p = f->data + pos;
@@ -1336,7 +1414,7 @@ static void assemble(DC *dc, int mode, int count, const uint32_t *ids, int first
 
 void sgl_draw_arrays(SGL *g, int mode, int first, int count)
 {
-    if (first < 0 || count < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (first < 0 || count < 0 || first > 0x7fffffff - count) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     if (!count) return;
     DC dc;
     if (!prep_draw(g, &dc)) return;
@@ -1364,7 +1442,22 @@ void sgl_draw_elements(SGL *g, int mode, int count, int type, int offset)
         ids[i] = v;
         if (v < mn) mn = v; if (v > mx) mx = v;
     }
-    if (mx - mn > 1000000) { free(ids); sgl_set_error(g, GL_INVALID_OPERATION); return; }
+    if (mx >= 0x7fffffffu || mx - mn > 1000000) { free(ids); sgl_set_error(g, GL_INVALID_OPERATION); return; }
     assemble(&dc, mode, count, ids, 0, (int)mn, (int)(mx - mn + 1));
     free(ids);
+}
+
+void sgl_draw_arrays_instanced(SGL *g, int mode, int first, int count, int instances)
+{
+    if (instances < 0 || first < 0 || count < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (mode < GL_POINTS || mode > GL_TRIANGLE_FAN) { sgl_set_error(g, GL_INVALID_ENUM); return; }
+    for (int i = 0; i < instances; i++) { g->instance = i; sgl_draw_arrays(g, mode, first, count); }
+    g->instance = 0;
+}
+void sgl_draw_elements_instanced(SGL *g, int mode, int count, int type, int offset, int instances)
+{
+    if (instances < 0 || count < 0 || offset < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (mode < GL_POINTS || mode > GL_TRIANGLE_FAN) { sgl_set_error(g, GL_INVALID_ENUM); return; }
+    for (int i = 0; i < instances; i++) { g->instance = i; sgl_draw_elements(g, mode, count, type, offset); }
+    g->instance = 0;
 }

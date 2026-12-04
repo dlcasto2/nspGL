@@ -53,8 +53,14 @@ typedef struct SGLProgram {
 
 typedef struct SGLAttribState {
     int enabled, buffer, size, type, normalized, stride, offset;
+    unsigned divisor;
     float generic[4];
 } SGLAttribState;
+
+typedef struct SGLVertexArray {
+    SGLAttribState attr[SGL_MAX_ATTRIBS];
+    int element_buffer;
+} SGLVertexArray;
 
 typedef struct SGLObjTab { void **v; int n, cap; } SGLObjTab;
 
@@ -80,11 +86,15 @@ typedef struct SGL {
     int stencil_func, stencil_ref, stencil_mask, stencil_wmask;
 
     int array_buffer, element_buffer, program, active_unit;
+    int copy_read_buffer, copy_write_buffer, vertex_array, instance;
+    SGLVertexArray default_vao;
+    SGLObjTab vertex_arrays;
     int tex2d[SGL_MAX_UNITS], texcube[SGL_MAX_UNITS];
     int framebuffer, renderbuffer;
     SGLAttribState attr[SGL_MAX_ATTRIBS];
     int unpack_flip_y, unpack_premul, unpack_align, pack_align;
     int error;
+    int version; /* context version, defaults to WebGL 1 */
 
     SGLObjTab buffers, textures, shaders, programs, framebuffers, renderbuffers;
 
@@ -104,6 +114,7 @@ enum {
     GL_CONSTANT_COLOR = 0x8001, GL_ONE_MINUS_CONSTANT_COLOR = 0x8002, GL_CONSTANT_ALPHA = 0x8003, GL_ONE_MINUS_CONSTANT_ALPHA = 0x8004,
     GL_FUNC_ADD = 0x8006, GL_FUNC_SUBTRACT = 0x800A, GL_FUNC_REVERSE_SUBTRACT = 0x800B,
     GL_ARRAY_BUFFER = 0x8892, GL_ELEMENT_ARRAY_BUFFER = 0x8893,
+    GL_COPY_READ_BUFFER = 0x8F36, GL_COPY_WRITE_BUFFER = 0x8F37,
     GL_FRONT = 0x404, GL_BACK = 0x405, GL_FRONT_AND_BACK = 0x408,
     GL_CULL_FACE = 0xB44, GL_BLEND = 0xBE2, GL_DITHER = 0xBD0, GL_STENCIL_TEST = 0xB90, GL_DEPTH_TEST = 0xB71,
     GL_SCISSOR_TEST = 0xC11, GL_POLYGON_OFFSET_FILL = 0x8037,
@@ -172,6 +183,15 @@ int sgl_get_attrib_location(SGL *g, int prog, const char *name);
 int sgl_get_uniform_location(SGL *g, int prog, const char *name, int *elem);
 void sgl_uniform(SGL *g, int prog, int uidx, int elem, const float *v, int nfloats);
 void sgl_get_uniform(SGL *g, int prog, int uidx, int elem, float *out, int *n);
+
+int sgl_create_vertex_array(SGL *g);
+void sgl_bind_vertex_array(SGL *g, int id);
+void sgl_delete_vertex_array(SGL *g, int id);
+void sgl_attrib_divisor(SGL *g, int index, unsigned divisor);
+void sgl_draw_arrays_instanced(SGL *g, int mode, int first, int count, int instances);
+void sgl_draw_elements_instanced(SGL *g, int mode, int count, int type, int offset, int instances);
+void sgl_copy_buffer_sub_data(SGL *g, int readtarget, int writetarget, int roff, int woff, int size);
+void sgl_get_buffer_sub_data(SGL *g, int target, int offset, void *out, int size);
 
 void sgl_vertex_attrib_pointer(SGL *g, int idx, int size, int type, int norm, int stride, int offset);
 void sgl_enable_attrib(SGL *g, int idx, int en);

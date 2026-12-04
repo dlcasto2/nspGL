@@ -43,7 +43,7 @@ typedef struct TypeSpec {
 } TypeSpec;
 
 enum { Q_NONE = 0, Q_CONST = 1, Q_ATTRIBUTE = 2, Q_UNIFORM = 4, Q_VARYING = 8,
-       Q_IN = 16, Q_OUT = 32, Q_INOUT = 48 };
+       Q_IN = 16, Q_OUT = 32, Q_INOUT = 48, Q_LAYOUT = 256 };
 
 struct Node {
     int k, line;
@@ -95,7 +95,7 @@ struct Compiler {
     Arena ar;
     jmp_buf jb;
     char *log; int loglen, logcap;
-    int stage;
+    int stage, version;
     int errors;
     /* defines */
     struct Macro { const char *name; int nparams; const char *params[16]; Tok *body; int nbody; int funclike; } *macros;

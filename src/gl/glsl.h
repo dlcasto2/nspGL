@@ -24,6 +24,7 @@ typedef struct GVar {
     GType type;
     int off;       /* float offset in the shader memory block */
     int storage;   /* GS_* */
+    int location;  /* explicit ES 3.00 attribute location, -1 when absent */
 } GVar;
 
 typedef struct GOp {
@@ -36,6 +37,7 @@ typedef void (*GSampleFn)(void *user, int unit, int cube, const float *coord, fl
 
 typedef struct GShader {
     int stage;            /* 0 = vertex, 1 = fragment */
+    int version;
     int ok;
     char *log;            /* compile log (malloc'd) */
     GOp *code; int ncode;
@@ -43,6 +45,7 @@ typedef struct GShader {
     GVar *vars; int nvars;
     int off_position, off_pointsize, off_fragcolor, off_fragcoord,
         off_frontfacing, off_pointcoord;
+    int off_vertexid, off_instanceid;
     int writes_pointsize;
     int has_discard;
     int nsamplers_used;

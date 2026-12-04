@@ -1,7 +1,7 @@
 # nspGL — WebGL + HTML viewer for the TI-Nspire CX (Ndless)
 
 nspGL opens `.html` files on the calculator, runs their JavaScript, and renders
-WebGL 1.0 (and basic 2D canvas) in software. It is a single Ndless program
+WebGL 1.0, an **experimental WebGL 2 subset**, and basic 2D canvas in software. It is a single Ndless program
 (`nspgl.tns`).
 
 Tested target: **TI-Nspire CX (non-II), OS 4.5.5.79, Ndless for 4.5.5**.
@@ -81,11 +81,44 @@ vertex), avoid `discard`, prefer `drawElements` with shared vertices.
 
 - No network: only local files (bare module imports like `import 'three'` won't
   resolve; vendor the library and import it by relative path).
-- No WebGL2, no stencil buffer, no mipmaps (mip filters fall back to linear/nearest),
+- WebGL 2 is partial; see the compatibility table below. No stencil buffer or mipmaps (mip filters fall back to linear/nearest),
   `dFdx/dFdy/fwidth` return 0, no `gl_FragDepth`, no antialiasing.
 - CSS support is basic (colors, display, fonts, text-align, margin/padding, simple
   absolute/fixed positioning). No flexbox/grid layout beyond centering.
 - No audio/video, no WebAssembly.
+
+## Experimental WebGL 2
+
+`canvas.getContext('webgl2')` now creates a distinct `WebGL2RenderingContext`.
+This is **not a conformant or complete WebGL 2 implementation**. It is intended
+for small, locally supplied pages that use the supported subset. Unmodified
+WebGL 2 engines such as modern three.js may require features it does not have.
+`gl.nspglExperimental === true` identifies this implementation. Context selection
+is permanent: a canvas already using WebGL 1 cannot also return WebGL 2 (or 2D).
+
+| Feature | Support |
+|---|---|
+| Vertex array objects | `create/bind/delete/isVertexArray`; saves enabled arrays, pointers, divisors and element buffer binding. Generic attribute values stay context-wide. |
+| Instancing | `drawArraysInstanced`, `drawElementsInstanced`, `vertexAttribDivisor`; software draws with a fresh vertex cache for every instance. |
+| Buffer transfers | `COPY_READ_BUFFER`, `COPY_WRITE_BUFFER`, `copyBufferSubData`, `getBufferSubData`; bounds and overlapping self-copy checks. |
+| Typed array upload overloads | `bufferData` / `bufferSubData` accept source element offset and element length. Readback accepts destination element offset and element length; zero length means the remaining view. |
+| GLSL ES 3.00 interfaces | `#version 300 es`, `__VERSION__ == 300`, vertex `in`/`out`, fragment `in`, one `out vec4`, `layout(location=N)` for attributes and fragment output 0. |
+| Shader IDs | `gl_VertexID` and `gl_InstanceID`, including indexed draws and nonzero `first`. |
+| Texture sampling | `texture()` with existing sampler2D/samplerCube storage; `textureProj()` for sampler2D. Existing level-zero filtering limits apply. |
+| Not implemented | 3D/array textures, immutable texture storage, multiple render targets, framebuffer blits, multisampling, uniform buffers/blocks, integer textures/attributes/unsigned GLSL arithmetic, transform feedback, query/sync/sampler objects, primitive restart, non-square matrix uniforms, and full GLSL ES 3.00 built-ins. |
+
+Unsupported WebGL 2 methods are absent; they are not placeholder success calls.
+This path retains WebGL 1's software-rendering limitations and performance costs.
+Integer shader values still use the existing float interpreter, so exact integer
+arithmetic is limited by float precision. Buffer sizes/offsets use signed 32-bit
+integers. Buffer deletion detaches references from saved VAOs as well as the
+current one; deferred lifetime of buffers in unbound VAOs is not implemented.
+The existing calculator startup, stack, timing and LCD paths are unchanged.
+
+Run `make test-webgl2` (with the host build dependencies below) to exercise the
+renderer and the actual DOM/QuickJS bindings, including pixel readback for
+instancing. `test/webgl2.html` can also be transferred as `webgl2.html.tns` for
+on-device checks. Host tests do not establish calculator compatibility or FPS.
 
 ## Building
 

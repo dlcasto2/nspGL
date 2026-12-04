@@ -151,6 +151,7 @@ static void add_var(G *g, const char *name, GType t, int off, int storage)
     memset(v, 0, sizeof *v);
     snprintf(v->name, sizeof v->name, "%s", name);
     v->type = t; v->off = off; v->storage = storage;
+    v->location = -1;
 }
 /* export a uniform, flattening structs */
 static void export_var(G *g, const char *name, GType t, int off, int storage)
@@ -534,8 +535,10 @@ static Opnd builtin(G *g, const char *nm, Opnd *A, int na, int line, int *found)
         emit(g, nm[1] == 'n' ? OP_ANY : OP_ALL, d, a, -1, -1, n, 0); return mkop(tf(GK_BOOL, 1), d);
     }
     if (!strncmp(nm, "texture", 7)) {
+        if (C->version == 300 && strcmp(nm, "texture") && strcmp(nm, "textureProj"))
+            cerr(C, line, "unsupported ES 3.00 texture function '%s'", nm);
         const char *s = nm + 7;
-        int cube = !strncmp(s, "Cube", 4);
+        int cube = !strncmp(s, "Cube", 4) || (na > 0 && A[0].t.kind == GK_SAMPLERCUBE);
         int proj = strstr(s, "Proj") != NULL;
         if (na < 2) cerr(C, line, "%s needs 2 arguments", nm);
         int smp = rv(g, &A[0]), crd = rv(g, &A[1]);
@@ -1004,11 +1007,28 @@ static void decl_global(G *g, Node *d)
         if (find_sym(g, v->name) && find_sym(g, v->name)->depth == 0 && !(q & (Q_UNIFORM | Q_VARYING)))
             cerr(C, v->line, "'%s' : redefinition", v->name);
         if (find_sym(g, v->name) && (q & (Q_UNIFORM | Q_VARYING))) continue;
+        if (q & (Q_IN | Q_OUT)) {
+            if (C->version != 300) cerr(C, v->line, "global in/out requires #version 300 es");
+            if ((q & Q_INOUT) == Q_INOUT) cerr(C, v->line, "global inout is invalid");
+            if (C->stage == 0) q |= (q & Q_IN) ? Q_ATTRIBUTE : Q_VARYING;
+            else if (q & Q_IN) q |= Q_VARYING;
+            else {
+                if (t.kind != GK_FLOAT || t.vec != 4 || t.mat || t.arr)
+                    cerr(C, v->line, "nspGL supports a single vec4 fragment output");
+                if ((q & Q_LAYOUT) && (q >> 16) != 0) cerr(C, v->line, "only fragment output location 0 is supported");
+                if (g->S->off_fragcolor >= 0) cerr(C, v->line, "multiple fragment outputs are not supported");
+                int off = aalloc(g, 4);
+                push_sym(g, v->name, t, off, 0, 0);
+                g->S->off_fragcolor = off;
+                continue;
+            }
+        }
         if (q & Q_ATTRIBUTE) {
             if (C->stage != 0) cerr(C, v->line, "attribute in fragment shader");
             int off = aalloc(g, tsz(g, t));
             push_sym(g, v->name, t, off, 1, 0);
             add_var(g, v->name, t, off, GS_ATTRIBUTE);
+            if (q & Q_LAYOUT) g->vars[g->nvars - 1].location = q >> 16;
         } else if (q & Q_UNIFORM) {
             int off = aalloc(g, tsz(g, t));
             push_sym(g, v->name, t, off, 1, 0);
@@ -1182,25 +1202,35 @@ GShader *glsl_compile(const char *src, int stage)
     Compiler *C = calloc(1, sizeof(Compiler));
     G *g = calloc(1, sizeof(G));
     S->stage = stage;
+    S->off_vertexid = S->off_instanceid = -1;
     C->stage = stage;
     g->C = C; g->S = S;
     S->off_position = S->off_pointsize = S->off_fragcolor = S->off_fragcoord = S->off_frontfacing = S->off_pointcoord = -1;
     if (!setjmp(C->jb)) {
         TokVec toks = {0};
         glsl_preprocess(C, src, &toks);
+        S->version = C->version;
         Node *root = glsl_parse(C, &toks);
         /* builtins */
         if (stage == 0) {
             S->off_position = builtin_var(g, "gl_Position", tf(GK_FLOAT, 4), GS_BUILTIN);
             S->off_pointsize = builtin_var(g, "gl_PointSize", tf(GK_FLOAT, 1), GS_BUILTIN);
             g->init[S->off_pointsize] = 1.0f;
+            if (C->version == 300) {
+                S->off_vertexid = builtin_var(g, "gl_VertexID", tf(GK_INT, 1), GS_BUILTIN);
+                S->off_instanceid = builtin_var(g, "gl_InstanceID", tf(GK_INT, 1), GS_BUILTIN);
+                find_sym(g, "gl_VertexID")->readonly = 1;
+                find_sym(g, "gl_InstanceID")->readonly = 1;
+            }
         } else {
             S->off_fragcoord = builtin_var(g, "gl_FragCoord", tf(GK_FLOAT, 4), GS_BUILTIN);
             S->off_frontfacing = builtin_var(g, "gl_FrontFacing", tf(GK_BOOL, 1), GS_BUILTIN);
             S->off_pointcoord = builtin_var(g, "gl_PointCoord", tf(GK_FLOAT, 2), GS_BUILTIN);
-            S->off_fragcolor = builtin_var(g, "gl_FragColor", tf(GK_FLOAT, 4), GS_BUILTIN);
-            GType fd = tf(GK_FLOAT, 4); fd.arr = 1;
-            push_sym(g, "gl_FragData", fd, S->off_fragcolor, 0, 0);
+            if (C->version != 300) {
+                S->off_fragcolor = builtin_var(g, "gl_FragColor", tf(GK_FLOAT, 4), GS_BUILTIN);
+                GType fd = tf(GK_FLOAT, 4); fd.arr = 1;
+                push_sym(g, "gl_FragData", fd, S->off_fragcolor, 0, 0);
+            }
         }
         static const struct { const char *n; int v; } lim[] = {
             {"gl_MaxVertexAttribs",8},{"gl_MaxVertexUniformVectors",128},{"gl_MaxVaryingVectors",8},
@@ -1224,6 +1254,10 @@ GShader *glsl_compile(const char *src, int stage)
                 g->funcs[g->nfuncs++] = x;
                 if (!strcmp(x->name, "main") && x->body) mainf = x;
             } else if (x->k == S_DECL) decl_global(g, x);
+        }
+        if (stage == 1 && S->off_fragcolor < 0) {
+            /* An output-free fragment shader produces no defined color. */
+            S->off_fragcolor = aalloc(g, 4);
         }
         if (!mainf) cerr(C, 0, "missing main()");
         g->inline_depth = 1;
