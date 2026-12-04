@@ -10,6 +10,7 @@ gl.uniformMatrix2x3fv(a,false,new Float32Array([9,.1,.2,.3,.4,.5,.6,9]),1,6);
 gl.uniformMatrix3x2fv(b,false,new Float32Array([1,0,0,1,0,0]));
 gl.drawArrays(gl.TRIANGLES,0,3);const px=new Uint8Array(4);gl.readPixels(4,4,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);check(px[1]===255&&px[0]===0,'matrix arithmetic: '+px);
 check(gl.getActiveUniform(p,0).type===gl.FLOAT_MAT2x3,'matrix reflection');
-gl.uniformMatrix2x3fv(a,true,new Float32Array(6));check(gl.getError()===gl.INVALID_VALUE,'transpose rejected');
+gl.uniformMatrix2x3fv(a,true,new Float32Array([.1,.4,.2,.5,.3,.6]));check(gl.getError()===gl.NO_ERROR,'WebGL2 transpose accepted');
+gl.drawArrays(gl.TRIANGLES,0,3);gl.readPixels(4,4,1,1,gl.RGBA,gl.UNSIGNED_BYTE,px);check(px[1]===255&&px[0]===0,'row-major matrix preserves rendering');
 check(gl.getError()===gl.NO_ERROR,'matrix errors');console.log('WEBGL2 MATRIX PASS');
 </script></body></html>

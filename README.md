@@ -127,8 +127,8 @@ VAOs is not implemented. The calculator startup, stack, timing and LCD paths are
 unchanged.
 
 Run `make test-webgl2` (with the host build dependencies below). It runs the native
-renderer checks and five real DOM/QuickJS integration pages, with pixel readback for
-instancing, textures/MRT/blits, UBO layout, matrices, and transform feedback. Tests
+renderer checks and six real DOM/QuickJS integration pages, with pixel readback for
+instancing, textures/MRT/blits, UBO layout, matrices, transform feedback, and image/nullable-object review regressions. Tests
 cover invalid ranges, short uploads, oversized offsets, immutable texture redefinition,
 and deleted/cross-context objects on the new paths. `samples/webgl2.html` is a small
 standalone instancing demo. Test/sample pages can be transferred with `.tns` appended.

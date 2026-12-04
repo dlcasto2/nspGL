@@ -1,7 +1,7 @@
 /* Additional WebGL 2 bindings, included into webgl_js.c. */
 static int owned_id(JSContext *ctx, GLCtx *c, JSValueConst value, int kind, SGLObjTab *tab)
 {
-    if(JS_IsNull(value))return 0;
+    if(JS_IsNull(value)||JS_IsUndefined(value))return 0;
     GLObj *o=JS_GetOpaque(value,obj_cid);
     if(!o||o->kind!=kind||o->owner!=c||o->id<=0||!sgl_obj(tab,o->id))return -1;
     return o->id;

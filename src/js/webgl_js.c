@@ -238,7 +238,7 @@ FN(m_bindBuffer) {
         sgl_set_error(g, GL_INVALID_ENUM); return JS_UNDEFINED;
     }
     int id = 0;
-    if (!JS_IsNull(A(1))) {
+    if (!JS_IsNull(A(1)) && !JS_IsUndefined(A(1))) {
         GLObj *o = JS_GetOpaque(A(1), obj_cid);
         if (!o || o->kind != OK_BUFFER || o->owner != c || o->id <= 0 || !sgl_obj(&g->buffers, o->id)) {
             sgl_set_error(g, GL_INVALID_OPERATION); return JS_UNDEFINED;
@@ -273,7 +273,7 @@ FN(m_bufferSubData)
 /* New WebGL2 objects validate ownership and invalidate wrappers on deletion. */
 static int vao_id(JSContext *ctx, GLCtx *c, JSValueConst value)
 {
-    if (JS_IsNull(value)) return 0;
+    if (JS_IsNull(value) || JS_IsUndefined(value)) return 0;
     GLObj *o = JS_GetOpaque(value, obj_cid);
     if (!o || o->owner != c || o->kind != OK_VERTEX_ARRAY || o->id <= 0 || !sgl_obj(&c->g->vertex_arrays, o->id)) return -1;
     return o->id;
@@ -282,7 +282,7 @@ FN(m_createVertexArray) { C return wrap_obj(ctx, c, OK_VERTEX_ARRAY, sgl_create_
 FN(m_bindVertexArray) { C int id = vao_id(ctx, c, A(0)); if (id < 0) sgl_set_error(g, GL_INVALID_OPERATION); else sgl_bind_vertex_array(g, id); return JS_UNDEFINED; }
 FN(m_isVertexArray) { C return JS_NewBool(ctx, vao_id(ctx, c, A(0)) > 0); }
 FN(m_deleteVertexArray) {
-    C if (JS_IsNull(A(0))) return JS_UNDEFINED;
+    C if (JS_IsNull(A(0)) || JS_IsUndefined(A(0))) return JS_UNDEFINED;
     GLObj *o = JS_GetOpaque(A(0), obj_cid);
     if (o && o->owner == c && o->kind == OK_VERTEX_ARRAY && !o->id) return JS_UNDEFINED;
     int id = vao_id(ctx, c, A(0));
@@ -448,12 +448,23 @@ static JSValue m_uniform(JSContext *ctx, JSValueConst this_val, int argc, JSValu
     if (!l) return JS_UNDEFINED;
     int n = magic & 15, isv = magic & 16, ismat = magic & 64;
     if(ismat){
-        if(JS_ToBool(ctx,A(1))){sgl_set_error(g,GL_INVALID_VALUE);return JS_UNDEFINED;}
+        int transpose = JS_ToBool(ctx,A(1));
+        if(transpose && c->version!=2){sgl_set_error(g,GL_INVALID_VALUE);return JS_UNDEFINED;}
         int count;float*values=get_floats(ctx,A(2),&count);if(!values)return JS_UNDEFINED;
         int rows=(magic>>8)&15;if(!rows)rows=n;int offset=c->version==2&&argc>3?I(3):0,length=c->version==2&&argc>4?I(4):0;
         if(offset<0||offset>count||length<0||(length&&length>count-offset)){sgl_set_error(g,GL_INVALID_VALUE);free(values);return JS_UNDEFINED;}
         count=length?length:count-offset;if(count%(n*rows)){sgl_set_error(g,GL_INVALID_VALUE);free(values);return JS_UNDEFINED;}
-        sgl_uniform(g,l->prog,l->uidx,l->elem,values+offset,count);free(values);return JS_UNDEFINED;
+        float *v = values + offset;
+        if (transpose) {
+            for (int matrix = 0; matrix < count; matrix += n * rows) {
+                float column_major[16];
+                for (int col = 0; col < n; col++)
+                    for (int row = 0; row < rows; row++)
+                        column_major[col * rows + row] = v[matrix + row * n + col];
+                memcpy(v + matrix, column_major, n * rows * sizeof(float));
+            }
+        }
+        sgl_uniform(g,l->prog,l->uidx,l->elem,v,count);free(values);return JS_UNDEFINED;
     }
     if (isv) {
         int cnt; float *f = get_floats(ctx, A(1), &cnt);
