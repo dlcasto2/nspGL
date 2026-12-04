@@ -9,7 +9,8 @@ for page, marker in [("webgl2.html", "WEBGL2 PASS"),
                      ("webgl2_extended.html", "WEBGL2 EXTENDED PASS"),
                      ("webgl2_ubo.html", "WEBGL2 UBO PASS"),
                      ("webgl2_matrix.html", "WEBGL2 MATRIX PASS"),
-                     ("webgl2_feedback.html", "WEBGL2 FEEDBACK PASS")]:
+                     ("webgl2_feedback.html", "WEBGL2 FEEDBACK PASS"),
+                     ("webgl_review_regressions.html", "WEBGL REVIEW REGRESSIONS PASS")]:
     result = subprocess.run([str(root / "build/nspgl-host"), str(root / "test" / page)],
                             env=env, capture_output=True, text=True)
     output = result.stdout + result.stderr

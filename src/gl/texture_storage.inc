@@ -69,9 +69,33 @@ void sgl_tex_sub_image(SGL *g, int target, int level, int x, int y, int w, int h
 { sgl_tex_upload(g,target,level,fmt,x,y,0,w,h,1,fmt,type,data,(size_t)-1,1); }
 void sgl_tex_image_rgba(SGL *g, int target, int level, int w, int h, const uint8_t *rgba, int fmt)
 {
+    if (w < 0 || h < 0 || w > 2048 || h > 2048) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (!upload_format(fmt, GL_UNSIGNED_BYTE)) { sgl_set_error(g, GL_INVALID_ENUM); return; }
+    size_t count = (size_t)w * h;
+    uint8_t *converted = NULL;
+    if (rgba && fmt != GL_RGBA) {
+        converted = malloc(count ? count * 4 : 4);
+        if (!converted) { sgl_set_error(g, 0x505); return; }
+        for (size_t i = 0; i < count; i++) {
+            const uint8_t *src = rgba + i * 4;
+            uint8_t *dst = converted + i * 4;
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+            switch (fmt) {
+            case GL_RGB: dst[3] = 255; break;
+            case GL_LUMINANCE: dst[1] = dst[2] = src[0]; dst[3] = 255; break;
+            case GL_LUMINANCE_ALPHA: dst[1] = dst[2] = src[0]; break;
+            case GL_ALPHA: dst[0] = dst[1] = dst[2] = 0; break;
+            case GL_RED: dst[1] = dst[2] = 0; dst[3] = 255; break;
+            case GL_RG: dst[2] = 0; dst[3] = 255; break;
+            }
+        }
+        rgba = converted;
+    }
+    /* Normalize image channels before the generic flip/premultiplication step. */
     int al=g->unpack_align; g->unpack_align=1;
-    sgl_tex_upload(g,target,level,fmt,0,0,0,w,h,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba,(size_t)w*h*4,0);
+    sgl_tex_upload(g,target,level,fmt,0,0,0,w,h,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba,count*4,0);
     g->unpack_align=al;
+    free(converted);
 }
 void sgl_tex_storage(SGL *g, int target, int levels, int fmt, int w, int h, int d)
 {
