@@ -7,8 +7,8 @@
 #include <stdio.h>
 #include <math.h>
 
-enum { OK_BUFFER, OK_TEXTURE, OK_PROGRAM, OK_SHADER, OK_FRAMEBUFFER, OK_RENDERBUFFER, OK_VERTEX_ARRAY, OK_COUNT };
-static const char *ok_names[OK_COUNT] = { "WebGLBuffer", "WebGLTexture", "WebGLProgram", "WebGLShader", "WebGLFramebuffer", "WebGLRenderbuffer", "WebGLVertexArrayObject" };
+enum { OK_BUFFER, OK_TEXTURE, OK_PROGRAM, OK_SHADER, OK_FRAMEBUFFER, OK_RENDERBUFFER, OK_VERTEX_ARRAY, OK_SAMPLER, OK_QUERY, OK_SYNC, OK_FEEDBACK, OK_COUNT };
+static const char *ok_names[OK_COUNT] = { "WebGLBuffer", "WebGLTexture", "WebGLProgram", "WebGLShader", "WebGLFramebuffer", "WebGLRenderbuffer", "WebGLVertexArrayObject", "WebGLSampler", "WebGLQuery", "WebGLSync", "WebGLTransformFeedback" };
 
 static JSClassID gl_cid, obj_cid, loc_cid;
 static JSValue gl2_proto, gl_proto, obj_proto[OK_COUNT], loc_proto;
@@ -67,7 +67,7 @@ static void drop_obj(JSContext *ctx, GLCtx *c, int kind, int id)
 {
     if (id > 0 && id < c->nobjs[kind]) {
         GLObj *o = JS_GetOpaque(c->objs[kind][id], obj_cid);
-        if (o && (kind == OK_BUFFER || kind == OK_VERTEX_ARRAY)) o->id = 0;
+        if (o && (kind == OK_BUFFER || kind >= OK_VERTEX_ARRAY)) o->id = 0;
         JS_FreeValue(ctx, c->objs[kind][id]); c->objs[kind][id] = JS_UNDEFINED;
     }
 }
@@ -191,8 +191,17 @@ FN(m_pixelStorei)
     C int p = I(0), v = I(1);
     if (p == GL_UNPACK_FLIP_Y_WEBGL) g->unpack_flip_y = v != 0;
     else if (p == GL_UNPACK_PREMULTIPLY_ALPHA_WEBGL) g->unpack_premul = v != 0;
-    else if (p == GL_UNPACK_ALIGNMENT) g->unpack_align = v;
-    else if (p == GL_PACK_ALIGNMENT) g->pack_align = v;
+    else if (p == GL_UNPACK_ALIGNMENT || p == GL_PACK_ALIGNMENT) {
+        if(v!=1 && v!=2 && v!=4 && v!=8) sgl_set_error(g,GL_INVALID_VALUE);
+        else if(p==GL_UNPACK_ALIGNMENT) g->unpack_align=v; else g->pack_align=v;
+    } else if(c->version==2) {
+        int *field=NULL;
+        switch(p){
+        case 0xCF2:field=&g->unpack_row_length;break;case 0x806E:field=&g->unpack_image_height;break;
+        case 0xCF4:field=&g->unpack_skip_pixels;break;case 0xCF3:field=&g->unpack_skip_rows;break;case 0x806D:field=&g->unpack_skip_images;break;
+        case 0xD02:field=&g->pack_row_length;break;case 0xD04:field=&g->pack_skip_pixels;break;case 0xD03:field=&g->pack_skip_rows;break;}
+        if(!field)sgl_set_error(g,GL_INVALID_ENUM);else if(v<0)sgl_set_error(g,GL_INVALID_VALUE);else *field=v;
+    } else sgl_set_error(g,GL_INVALID_ENUM);
     return JS_UNDEFINED;
 }
 FN(m_getError) { C int e = g->error; g->error = 0; return JS_NewInt32(ctx, e); }
@@ -225,7 +234,7 @@ ISOBJ(m_isRenderbuffer, OK_RENDERBUFFER, renderbuffers)
 FN(m_bindBuffer) {
     C int target = I(0);
     if (target != GL_ARRAY_BUFFER && target != GL_ELEMENT_ARRAY_BUFFER &&
-        !(c->version == 2 && (target == GL_COPY_READ_BUFFER || target == GL_COPY_WRITE_BUFFER))) {
+        !(c->version == 2 && (target == GL_COPY_READ_BUFFER || target == GL_COPY_WRITE_BUFFER || target == GL_PIXEL_PACK_BUFFER || target == GL_PIXEL_UNPACK_BUFFER || target==GL_UNIFORM_BUFFER || target==GL_TRANSFORM_FEEDBACK_BUFFER))) {
         sgl_set_error(g, GL_INVALID_ENUM); return JS_UNDEFINED;
     }
     int id = 0;
@@ -281,7 +290,7 @@ FN(m_deleteVertexArray) {
     else { sgl_delete_vertex_array(g, id); o->id = 0; drop_obj(ctx, c, OK_VERTEX_ARRAY, id); }
     return JS_UNDEFINED;
 }
-FN(m_vertexAttribDivisor) { C unsigned divisor = 0; JS_ToUint32(ctx, &divisor, A(1)); sgl_attrib_divisor(g, I(0), divisor); return JS_UNDEFINED; }
+FN(m_vertexAttribDivisor) { C uint32_t divisor = 0; JS_ToUint32(ctx, &divisor, A(1)); sgl_attrib_divisor(g, I(0), divisor); return JS_UNDEFINED; }
 FN(m_drawArraysInstanced) { C sgl_draw_arrays_instanced(g, I(0), I(1), I(2), I(3)); return JS_UNDEFINED; }
 FN(m_drawElementsInstanced) { C sgl_draw_elements_instanced(g, I(0), I(1), I(2), I(3), I(4)); return JS_UNDEFINED; }
 FN(m_copyBufferSubData) { C sgl_copy_buffer_sub_data(g, I(0), I(1), I(2), I(3), I(4)); return JS_UNDEFINED; }
@@ -308,7 +317,7 @@ FN(m_getBufferSubData) {
 FN(m_getBufferParameter)
 {
     C int t = I(0), p = I(1);
-    SGLBuffer *b = sgl_obj(&g->buffers, t == GL_ARRAY_BUFFER ? g->array_buffer : t == GL_ELEMENT_ARRAY_BUFFER ? g->element_buffer : t == GL_COPY_READ_BUFFER ? g->copy_read_buffer : t == GL_COPY_WRITE_BUFFER ? g->copy_write_buffer : 0);
+    SGLBuffer *b = sgl_obj(&g->buffers, t == GL_ARRAY_BUFFER ? g->array_buffer : t == GL_ELEMENT_ARRAY_BUFFER ? g->element_buffer : t == GL_COPY_READ_BUFFER ? g->copy_read_buffer : t == GL_COPY_WRITE_BUFFER ? g->copy_write_buffer : t==GL_UNIFORM_BUFFER?g->uniform_buffer:t==GL_PIXEL_PACK_BUFFER?g->pixel_pack_buffer:t==GL_PIXEL_UNPACK_BUFFER?g->pixel_unpack_buffer:0);
     if (!b) return JS_NULL;
     if (p == 0x8764) return JS_NewInt32(ctx, b->size);
     if (p == 0x8765) return JS_NewInt32(ctx, b->usage);
@@ -367,7 +376,7 @@ FN(m_bindAttribLocation)
     return JS_UNDEFINED;
 }
 FN(m_linkProgram) { C sgl_link_program(g, unwrap(ctx, A(0), OK_PROGRAM)); return JS_UNDEFINED; }
-FN(m_useProgram) { C int id = unwrap(ctx, A(0), OK_PROGRAM); sgl_use_program(g, id < 0 ? 0 : id); return JS_UNDEFINED; }
+FN(m_useProgram) { C int id = unwrap(ctx, A(0), OK_PROGRAM); if(sgl_feedback(g)->active&&!sgl_feedback(g)->paused&&id!=g->program)sgl_set_error(g,GL_INVALID_OPERATION);else sgl_use_program(g, id < 0 ? 0 : id); return JS_UNDEFINED; }
 FN(m_validateProgram) { (void)ctx; (void)this_val; (void)argc; (void)argv; return JS_UNDEFINED; }
 FN(m_getProgramParameter)
 {
@@ -378,6 +387,8 @@ FN(m_getProgramParameter)
     case 0x8B83: return JS_NewBool(ctx, p->link_ok);
     case 0x8B80: return JS_NewBool(ctx, p->deleted);
     case 0x8B85: return JS_NewInt32(ctx, (p->vs ? 1 : 0) + (p->fs ? 1 : 0));
+    case 0x8A36:return JS_NewInt32(ctx,p->nblocks);
+    case 0x8C83:return JS_NewInt32(ctx,p->feedback_count);case 0x8C7F:return JS_NewInt32(ctx,p->feedback_mode?p->feedback_mode:0x8C8C);
     case 0x8B86: return JS_NewInt32(ctx, p->nunis);
     case 0x8B89: return JS_NewInt32(ctx, p->nattrs);
     }
@@ -436,18 +447,13 @@ static JSValue m_uniform(JSContext *ctx, JSValueConst this_val, int argc, JSValu
     C GLLoc *l = getloc(A(0));
     if (!l) return JS_UNDEFINED;
     int n = magic & 15, isv = magic & 16, ismat = magic & 64;
-    if (ismat) {
-        int cnt; float *f = get_floats(ctx, A(2), &cnt);
-        if (!f) return JS_UNDEFINED;
-        if (JS_ToBool(ctx, A(1))) {   /* transpose (WebGL forbids, but be lenient) */
-            for (int m = 0; m + n * n <= cnt; m += n * n) {
-                float t[16]; for (int r = 0; r < n; r++) for (int cc = 0; cc < n; cc++) t[cc * n + r] = f[m + r * n + cc];
-                memcpy(f + m, t, n * n * sizeof(float));
-            }
-        }
-        sgl_uniform(g, l->prog, l->uidx, l->elem, f, cnt);
-        free(f);
-        return JS_UNDEFINED;
+    if(ismat){
+        if(JS_ToBool(ctx,A(1))){sgl_set_error(g,GL_INVALID_VALUE);return JS_UNDEFINED;}
+        int count;float*values=get_floats(ctx,A(2),&count);if(!values)return JS_UNDEFINED;
+        int rows=(magic>>8)&15;if(!rows)rows=n;int offset=c->version==2&&argc>3?I(3):0,length=c->version==2&&argc>4?I(4):0;
+        if(offset<0||offset>count||length<0||(length&&length>count-offset)){sgl_set_error(g,GL_INVALID_VALUE);free(values);return JS_UNDEFINED;}
+        count=length?length:count-offset;if(count%(n*rows)){sgl_set_error(g,GL_INVALID_VALUE);free(values);return JS_UNDEFINED;}
+        sgl_uniform(g,l->prog,l->uidx,l->elem,values+offset,count);free(values);return JS_UNDEFINED;
     }
     if (isv) {
         int cnt; float *f = get_floats(ctx, A(1), &cnt);
@@ -515,19 +521,37 @@ FN(m_drawArrays) { C sgl_draw_arrays(g, I(0), I(1), I(2)); return JS_UNDEFINED; 
 FN(m_drawElements) { C sgl_draw_elements(g, I(0), I(1), I(2), I(3)); return JS_UNDEFINED; }
 FN(m_readPixels)
 {
-    C int x = I(0), y = I(1), w = I(2), h = I(3), type = I(5);
-    size_t len; uint8_t *p = get_bytes(ctx, A(6), &len, NULL);
-    if (!p || w <= 0 || h <= 0) return JS_UNDEFINED;
-    uint8_t *tmp = malloc((size_t)w * h * 4 + 16);
-    int pa = g->pack_align; g->pack_align = 1;
-    sgl_read_pixels(g, x, y, w, h, tmp);
-    g->pack_align = pa;
-    if (type == GL_FLOAT) {
-        size_t n = len / 4 < (size_t)w * h * 4 ? len / 4 : (size_t)w * h * 4;
-        for (size_t i = 0; i < n; i++) { float f = tmp[i] / 255.0f; memcpy(p + i * 4, &f, 4); }
-    } else memcpy(p, tmp, len < (size_t)w * h * 4 ? len : (size_t)w * h * 4);
-    free(tmp);
-    return JS_UNDEFINED;
+    C int x=I(0),y=I(1),w=I(2),h=I(3),type=I(5);
+    if(w<0||h<0){sgl_set_error(g,GL_INVALID_VALUE);return JS_UNDEFINED;}
+    if(I(4)!=GL_RGBA||(type!=GL_UNSIGNED_BYTE&&type!=GL_FLOAT)){sgl_set_error(g,GL_INVALID_ENUM);return JS_UNDEFINED;}
+    if((size_t)w*h>4u*1024u*1024u){sgl_set_error(g,0x505);return JS_UNDEFINED;}
+    size_t len=0,bpe=1;uint8_t *p=NULL;
+    if(c->version==2&&JS_IsNumber(A(6))){
+        SGLBuffer*b=sgl_obj(&g->buffers,g->pixel_pack_buffer);int offset=I(6);
+        if(!b||offset<0||offset>b->size){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}p=b->data+offset;len=b->size-offset;
+    }else{
+        if(c->version==2&&g->pixel_pack_buffer){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+        p=get_bytes(ctx,A(6),&len,&bpe);int offset=c->version==2?I(7):0;
+        if(!p||offset<0||(size_t)offset>len/bpe){sgl_set_error(g,GL_INVALID_VALUE);return JS_UNDEFINED;}p+=(size_t)offset*bpe;len-=(size_t)offset*bpe;
+    }
+    size_t pixel=type==GL_FLOAT?16:4,row=g->pack_row_length?g->pack_row_length:w;
+    if(row>((size_t)-1-g->pack_align+1)/pixel){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+    size_t stride=(row*pixel+g->pack_align-1)/g->pack_align*g->pack_align;
+    if((size_t)g->pack_skip_rows>(stride?len/stride:len)||(size_t)g->pack_skip_pixels>len/pixel){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+    size_t start=(size_t)g->pack_skip_rows*stride+(size_t)g->pack_skip_pixels*pixel;
+    if(start>len||(h&&(size_t)(h-1)>(stride?(len-start)/stride:len))){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+    size_t need=(w&&h)?start+(size_t)(h-1)*stride+(size_t)w*pixel:0;
+    if(need>len){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+    if(!w||!h)return JS_UNDEFINED;
+    if(c->version==2&&!sgl_readable(g))return JS_UNDEFINED;
+    uint8_t *tmp=malloc((size_t)w*h*4);if(!tmp){sgl_set_error(g,0x505);return JS_UNDEFINED;}
+    int pa=g->pack_align;g->pack_align=1;sgl_read_pixels(g,x,y,w,h,tmp);g->pack_align=pa;
+    for(int j=0;j<h;j++){
+        uint8_t *dest=p+start+(size_t)j*stride;uint8_t *source=tmp+(size_t)j*w*4;
+        if(type==GL_FLOAT){for(int i=0;i<w*4;i++){float f=source[i]/255.f;memcpy(dest+(size_t)i*4,&f,4);}}
+        else memcpy(dest,source,(size_t)w*4);
+    }
+    free(tmp);return JS_UNDEFINED;
 }
 
 /* ---------------- textures ---------------- */
@@ -536,9 +560,14 @@ FN(m_texParameteri) { C sgl_tex_parameter(g, I(0), I(1), (int)ad(ctx, A(2))); re
 FN(m_getTexParameter)
 {
     C int t = I(0), p = I(1);
-    SGLTexture *tx = sgl_obj(&g->textures, t == GL_TEXTURE_2D ? g->tex2d[g->active_unit] : g->texcube[g->active_unit]);
+    SGLTexture *tx = sgl_bound_texture(g,t);
     if (!tx) return JS_NULL;
-    switch (p) { case GL_TEXTURE_MIN_FILTER: return JS_NewInt32(ctx, tx->minf); case GL_TEXTURE_MAG_FILTER: return JS_NewInt32(ctx, tx->magf);
+    switch (p) {
+    case GL_TEXTURE_WRAP_R:return JS_NewInt32(ctx,tx->wrapr);
+    case 0x813C:return JS_NewInt32(ctx,tx->base_level);case 0x813D:return JS_NewInt32(ctx,tx->max_level);
+    case 0x813A:return JS_NewFloat64(ctx,tx->min_lod);case 0x813B:return JS_NewFloat64(ctx,tx->max_lod);
+    case 0x912F:return JS_NewBool(ctx,tx->immutable);case 0x82DF:return JS_NewInt32(ctx,tx->immutable_levels);
+    case GL_TEXTURE_MIN_FILTER: return JS_NewInt32(ctx, tx->minf); case GL_TEXTURE_MAG_FILTER: return JS_NewInt32(ctx, tx->magf);
                  case GL_TEXTURE_WRAP_S: return JS_NewInt32(ctx, tx->wraps); case GL_TEXTURE_WRAP_T: return JS_NewInt32(ctx, tx->wrapt); }
     return JS_NULL;
 }
@@ -599,11 +628,13 @@ static uint8_t *source_pixels(JSContext *ctx, JSValueConst src, int *w, int *h)
     return r;
 }
 
+static JSValue upload2(JSContext *,JSValueConst,int,JSValueConst *,int);
 FN(m_texImage2D)
 {
     C int target = I(0), level = I(1), ifmt = I(2);
     if (argc >= 9) {
         int w = I(3), h = I(4), fmt = I(6), type = I(7);
+        if (c->version==2) return upload2(ctx,this_val,argc,argv,0);
         size_t len = 0; uint8_t *p = NULL;
         if (!JS_IsNull(A(8)) && !JS_IsUndefined(A(8))) p = get_bytes(ctx, A(8), &len, NULL);
         sgl_tex_image(g, target, level, ifmt, w, h, fmt, type, p);
@@ -621,6 +652,7 @@ FN(m_texSubImage2D)
 {
     C int target = I(0), level = I(1), x = I(2), y = I(3);
     if (argc >= 9) {
+        if (c->version==2) return upload2(ctx,this_val,argc,argv,1);
         size_t len; uint8_t *p = get_bytes(ctx, A(8), &len, NULL);
         if (p) sgl_tex_sub_image(g, target, level, x, y, I(4), I(5), I(6), I(7), p);
         return JS_UNDEFINED;
@@ -638,13 +670,33 @@ FN(m_texSubImage2D)
 }
 FN(m_copyTexImage2D) { C sgl_copy_tex_image(g, I(0), I(1), I(3), I(4), I(5), I(6)); return JS_UNDEFINED; }
 
+static int framebuffer_target(SGL *,int);
+#include "webgl2_extra.inc"
+
 /* ---------------- framebuffers ---------------- */
-FN(m_bindFramebuffer) { C int id = unwrap(ctx, A(1), OK_FRAMEBUFFER); sgl_bind_framebuffer(g, id < 0 ? 0 : id); return JS_UNDEFINED; }
-FN(m_bindRenderbuffer) { C int id = unwrap(ctx, A(1), OK_RENDERBUFFER); sgl_bind_renderbuffer(g, id < 0 ? 0 : id); return JS_UNDEFINED; }
-FN(m_framebufferTexture2D) { C sgl_framebuffer_texture(g, I(1), I(2), unwrap(ctx, A(3), OK_TEXTURE)); return JS_UNDEFINED; }
-FN(m_framebufferRenderbuffer) { C sgl_framebuffer_renderbuffer(g, I(1), unwrap(ctx, A(3), OK_RENDERBUFFER)); return JS_UNDEFINED; }
-FN(m_renderbufferStorage) { C sgl_renderbuffer_storage(g, I(1), I(2), I(3)); return JS_UNDEFINED; }
-FN(m_checkFramebufferStatus) { C return JS_NewInt32(ctx, sgl_check_framebuffer(g)); }
+static int framebuffer_target(SGL*g,int target)
+{
+    if(target==GL_FRAMEBUFFER||(target==0x8CA9&&g->version==2))return g->framebuffer;
+    if(target==0x8CA8&&g->version==2)return g->read_framebuffer;
+    sgl_set_error(g,GL_INVALID_ENUM);return -1;
+}
+FN(m_bindFramebuffer){C int target=I(0),id=owned_id(ctx,c,A(1),OK_FRAMEBUFFER,&g->framebuffers);if(id<0)sgl_set_error(g,GL_INVALID_OPERATION);else if(target==GL_FRAMEBUFFER)sgl_bind_framebuffer(g,id);else if(c->version==2&&target==0x8CA9)g->framebuffer=id;else if(c->version==2&&target==0x8CA8)g->read_framebuffer=id;else sgl_set_error(g,GL_INVALID_ENUM);return JS_UNDEFINED;}
+FN(m_bindRenderbuffer){C int id=owned_id(ctx,c,A(1),OK_RENDERBUFFER,&g->renderbuffers);if(I(0)!=GL_RENDERBUFFER)sgl_set_error(g,GL_INVALID_ENUM);else if(id<0)sgl_set_error(g,GL_INVALID_OPERATION);else sgl_bind_renderbuffer(g,id);return JS_UNDEFINED;}
+FN(m_framebufferTexture2D){
+    C int fb=framebuffer_target(g,I(0)),draw=g->framebuffer,id=owned_id(ctx,c,A(3),OK_TEXTURE,&g->textures);
+    if(fb<0)return JS_UNDEFINED;if(id<0){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+    int target=I(2),level=I(4);SGLTexture*t=sgl_obj(&g->textures,id);
+    if(target!=GL_TEXTURE_2D&&(target<GL_TEXTURE_CUBE_MAP_POSITIVE_X||target>=GL_TEXTURE_CUBE_MAP_POSITIVE_X+6)){sgl_set_error(g,GL_INVALID_ENUM);return JS_UNDEFINED;}
+    if(level<0||level>=SGL_MAX_LEVELS){sgl_set_error(g,GL_INVALID_VALUE);return JS_UNDEFINED;}
+    if(t&&t->target!=(target==GL_TEXTURE_2D?target:GL_TEXTURE_CUBE_MAP)){sgl_set_error(g,GL_INVALID_OPERATION);return JS_UNDEFINED;}
+    g->framebuffer=fb;sgl_framebuffer_texture(g,I(1),target,id);
+    SGLFramebuffer*f=sgl_obj(&g->framebuffers,fb);int index=I(1)-GL_COLOR_ATTACHMENT0;
+    if(f&&index>=0&&index<SGL_MAX_DRAW_BUFFERS)f->color[index].level=level;
+    g->framebuffer=draw;return JS_UNDEFINED;
+}
+FN(m_framebufferRenderbuffer){C int fb=framebuffer_target(g,I(0)),draw=g->framebuffer,id=owned_id(ctx,c,A(3),OK_RENDERBUFFER,&g->renderbuffers);if(fb<0)return JS_UNDEFINED;if(I(2)!=GL_RENDERBUFFER)sgl_set_error(g,GL_INVALID_ENUM);else if(id<0)sgl_set_error(g,GL_INVALID_OPERATION);else{g->framebuffer=fb;sgl_framebuffer_renderbuffer(g,I(1),id);g->framebuffer=draw;}return JS_UNDEFINED;}
+FN(m_renderbufferStorage){C sgl_renderbuffer_storage(g,I(1),I(2),I(3));return JS_UNDEFINED;}
+FN(m_checkFramebufferStatus){C int fb=framebuffer_target(g,I(0)),draw=g->framebuffer;if(fb<0)return JS_NewInt32(ctx,0);g->framebuffer=fb;int status=sgl_check_framebuffer(g);g->framebuffer=draw;return JS_NewInt32(ctx,status);}
 FN(m_getRenderbufferParameter)
 {
     C SGLRenderbuffer *r = sgl_obj(&g->renderbuffers, g->renderbuffer);
@@ -654,19 +706,25 @@ FN(m_getRenderbufferParameter)
 }
 FN(m_getFramebufferAttachmentParameter)
 {
-    C SGLFramebuffer *f = sgl_obj(&g->framebuffers, g->framebuffer);
-    if (!f) return JS_NULL;
-    int att = I(1), p = I(2);
-    if (p == 0x8CD0) {
-        if (att == GL_COLOR_ATTACHMENT0) return JS_NewInt32(ctx, f->color_tex ? 0x1702 : f->color_rb ? GL_RENDERBUFFER : 0);
-        if (att == GL_DEPTH_ATTACHMENT) return JS_NewInt32(ctx, f->depth_rb ? GL_RENDERBUFFER : 0);
-        return JS_NewInt32(ctx, 0);
+    C int fb=framebuffer_target(g,I(0));if(fb<0)return JS_NULL;
+    SGLFramebuffer*f=sgl_obj(&g->framebuffers,fb);if(!f){sgl_set_error(g,GL_INVALID_OPERATION);return JS_NULL;}
+    int index=I(1)-GL_COLOR_ATTACHMENT0,rb=0;SGLAttachment*a=NULL;
+    if(index>=0&&index<SGL_MAX_DRAW_BUFFERS)a=&f->color[index];
+    else if(I(1)==GL_DEPTH_ATTACHMENT)rb=f->depth_rb;
+    else if(I(1)==GL_STENCIL_ATTACHMENT)rb=f->stencil_rb;
+    else{sgl_set_error(g,GL_INVALID_ENUM);return JS_NULL;}
+    int tex=a?a->tex:0;if(a)rb=a->rb;
+    switch(I(2)){
+    case 0x8CD0:return JS_NewInt32(ctx,tex?0x1702:rb?GL_RENDERBUFFER:0);
+    case 0x8CD1:return tex?wrap_obj(ctx,c,OK_TEXTURE,tex):wrap_obj(ctx,c,OK_RENDERBUFFER,rb);
+    case 0x8CD2:return JS_NewInt32(ctx,a?a->level:0);
+    case 0x8CD3:return JS_NewInt32(ctx,a&&a->target>=GL_TEXTURE_CUBE_MAP_POSITIVE_X&&a->target<GL_TEXTURE_CUBE_MAP_POSITIVE_X+6?a->target:0);
+    case 0x8CD4:return JS_NewInt32(ctx,a?a->layer:0);
+    case 0x8210:return JS_NewInt32(ctx,0x8C17);
+    case 0x8211:return JS_NewInt32(ctx,0x2601);
+    case 0x8212:case 0x8213:case 0x8214:case 0x8215:return JS_NewInt32(ctx,(tex||rb)?8:0);
+    default:sgl_set_error(g,GL_INVALID_ENUM);return JS_NULL;
     }
-    if (p == 0x8CD1) {
-        if (att == GL_COLOR_ATTACHMENT0) return f->color_tex ? wrap_obj(ctx, c, OK_TEXTURE, f->color_tex) : wrap_obj(ctx, c, OK_RENDERBUFFER, f->color_rb);
-        if (att == GL_DEPTH_ATTACHMENT) return wrap_obj(ctx, c, OK_RENDERBUFFER, f->depth_rb);
-    }
-    return JS_NewInt32(ctx, 0);
 }
 
 /* ---------------- queries ---------------- */
@@ -687,6 +745,7 @@ static JSValue i32arr(JSContext *ctx, const int *v, int n)
 FN(m_getParameter)
 {
     C int p = I(0);
+    if(c->version==2&&p>=0x8825&&p<0x8825+SGL_MAX_DRAW_BUFFERS){SGLFramebuffer*f=sgl_obj(&g->framebuffers,g->framebuffer);return JS_NewInt32(ctx,f?f->draw_buffers[p-0x8825]:p==0x8825?g->default_draw_buffer:0);}
     switch (p) {
     case 0x1F00: return JS_NewString(ctx, "nspGL");
     case 0x1F01: return JS_NewString(ctx, "nspGL software rasterizer (TI-Nspire CX)");
@@ -699,8 +758,9 @@ FN(m_getParameter)
     case 0x8DFB: return JS_NewInt32(ctx, 256);
     case 0x8DFC: return JS_NewInt32(ctx, 16);
     case 0x8DFD: return JS_NewInt32(ctx, 256);
-    case 0x8B4D: case 0x8872: return JS_NewInt32(ctx, SGL_MAX_UNITS);
-    case 0x8B4C: return JS_NewInt32(ctx, 4);
+    case 0x8B4D: return JS_NewInt32(ctx,SGL_MAX_UNITS);
+    case 0x8872: return JS_NewInt32(ctx,c->version==2?16:8);
+    case 0x8B4C: return JS_NewInt32(ctx,c->version==2?16:4);
     case 0x0D3A: { int v[2] = { 4096, 4096 }; return i32arr(ctx, v, 2); }
     case 0x846D: { float v[2] = { 1, 128 }; return f32arr(ctx, v, 2); }
     case 0x846E: { float v[2] = { 1, 8 }; return f32arr(ctx, v, 2); }
@@ -724,6 +784,16 @@ FN(m_getParameter)
     case 0x883D: return JS_NewInt32(ctx, g->beq_a);
     case 0x84E0: return JS_NewInt32(ctx, GL_TEXTURE0 + g->active_unit);
     case 0x8B8D: return wrap_obj(ctx, c, OK_PROGRAM, g->program);
+    case 0x806A: if(c->version==2) return wrap_obj(ctx,c,OK_TEXTURE,g->tex3d[g->active_unit]); break;
+    case 0x8C1D: if(c->version==2) return wrap_obj(ctx,c,OK_TEXTURE,g->texarray[g->active_unit]); break;
+    case 0x8919: if(c->version==2) return wrap_obj(ctx,c,OK_SAMPLER,g->sampler_binding[g->active_unit]); break;
+    case 0x88ED: if(c->version==2) return wrap_obj(ctx,c,OK_BUFFER,g->pixel_pack_buffer); break;
+    case 0x88EF: if(c->version==2) return wrap_obj(ctx,c,OK_BUFFER,g->pixel_unpack_buffer); break;
+    case 0x8073: case 0x88FF: if(c->version==2) return JS_NewInt32(ctx,2048); break;
+    case 0x9247: if(c->version==2) return JS_NewInt32(ctx,0); break;
+    case 0xCF2: return JS_NewInt32(ctx,g->unpack_row_length);case 0xCF3:return JS_NewInt32(ctx,g->unpack_skip_rows);case 0xCF4:return JS_NewInt32(ctx,g->unpack_skip_pixels);
+    case 0x806E:return JS_NewInt32(ctx,g->unpack_image_height);case 0x806D:return JS_NewInt32(ctx,g->unpack_skip_images);
+    case 0xD02:return JS_NewInt32(ctx,g->pack_row_length);case 0xD03:return JS_NewInt32(ctx,g->pack_skip_rows);case 0xD04:return JS_NewInt32(ctx,g->pack_skip_pixels);
     case 0x85B5: if (c->version == 2) return wrap_obj(ctx, c, OK_VERTEX_ARRAY, g->vertex_array); break;
     case GL_COPY_READ_BUFFER: if (c->version == 2) return wrap_obj(ctx, c, OK_BUFFER, g->copy_read_buffer); break;
     case GL_COPY_WRITE_BUFFER: if (c->version == 2) return wrap_obj(ctx, c, OK_BUFFER, g->copy_write_buffer); break;
@@ -731,7 +801,23 @@ FN(m_getParameter)
     case 0x8895: return wrap_obj(ctx, c, OK_BUFFER, g->element_buffer);
     case 0x8069: return wrap_obj(ctx, c, OK_TEXTURE, g->tex2d[g->active_unit]);
     case 0x8514: return wrap_obj(ctx, c, OK_TEXTURE, g->texcube[g->active_unit]);
+    case 0x8E25:if(c->version==2)return wrap_obj(ctx,c,OK_FEEDBACK,g->feedback_binding);break;
+    case 0x8E24:if(c->version==2)return JS_NewBool(ctx,sgl_feedback(g)->active);break;
+    case 0x8E23:if(c->version==2)return JS_NewBool(ctx,sgl_feedback(g)->paused);break;
+    case 0x8C8F:if(c->version==2)return wrap_obj(ctx,c,OK_BUFFER,g->feedback_buffer);break;
+    case 0x8C8A:if(c->version==2)return JS_NewInt32(ctx,64);break;
+    case 0x8C8B:case 0x8C80:if(c->version==2)return JS_NewInt32(ctx,4);break;
+    case 0x8C89:if(c->version==2)return JS_NewBool(ctx,g->rasterizer_discard);break;
+    case 0x8A28:if(c->version==2)return wrap_obj(ctx,c,OK_BUFFER,g->uniform_buffer);break;
+    case 0x8A2F:if(c->version==2)return JS_NewInt32(ctx,SGL_MAX_UBO_BINDINGS);break;
+    case 0x8A30:if(c->version==2)return JS_NewInt32(ctx,16384);break;
+    case 0x8A34:if(c->version==2)return JS_NewInt32(ctx,16);break;
+    case 0x8A2B:case 0x8A2D:if(c->version==2)return JS_NewInt32(ctx,12);break;
+    case 0x8A2E:if(c->version==2)return JS_NewInt32(ctx,24);break;
     case 0x8CA6: return wrap_obj(ctx, c, OK_FRAMEBUFFER, g->framebuffer);
+    case 0x8CAA:if(c->version==2)return wrap_obj(ctx,c,OK_FRAMEBUFFER,g->read_framebuffer);break;
+    case 0x0C02:{SGLFramebuffer*f=sgl_obj(&g->framebuffers,g->read_framebuffer);return JS_NewInt32(ctx,f?f->read_buffer:g->default_read_buffer);}
+    case 0x8824:case 0x8CDF:if(c->version==2)return JS_NewInt32(ctx,SGL_MAX_DRAW_BUFFERS);break;
     case 0x8CA7: return wrap_obj(ctx, c, OK_RENDERBUFFER, g->renderbuffer);
     case 0x0CF5: return JS_NewInt32(ctx, g->unpack_align);
     case 0x0D05: return JS_NewInt32(ctx, g->pack_align);
@@ -878,6 +964,23 @@ static const JSCFunctionListEntry gl_funcs[] = {
 };
 
 static const JSCFunctionListEntry gl2_funcs[] = {
+    M("bindBufferBase",m_bindBufferBase,3),M("bindBufferRange",m_bindBufferRange,5),M("getIndexedParameter",m_getIndexedParameter,2),
+    M("getUniformIndices",m_getUniformIndices,2),M("getActiveUniforms",m_getActiveUniforms,3),M("getUniformBlockIndex",m_getUniformBlockIndex,2),
+    M("getActiveUniformBlockName",m_getActiveUniformBlockName,2),M("getActiveUniformBlockParameter",m_getActiveUniformBlockParameter,3),M("uniformBlockBinding",m_uniformBlockBinding,3),
+    U("uniformMatrix2x3fv",64|2|(3<<8),3),U("uniformMatrix2x4fv",64|2|(4<<8),3),U("uniformMatrix3x2fv",64|3|(2<<8),3),
+    U("uniformMatrix3x4fv",64|3|(4<<8),3),U("uniformMatrix4x2fv",64|4|(2<<8),3),U("uniformMatrix4x3fv",64|4|(3<<8),3),
+    M("createTransformFeedback",m_createTransformFeedback,0),M("deleteTransformFeedback",m_deleteTransformFeedback,1),M("isTransformFeedback",m_isTransformFeedback,1),M("bindTransformFeedback",m_bindTransformFeedback,2),
+    M("beginTransformFeedback",m_beginTransformFeedback,1),M("endTransformFeedback",m_endTransformFeedback,0),M("pauseTransformFeedback",m_pauseTransformFeedback,0),M("resumeTransformFeedback",m_resumeTransformFeedback,0),
+    M("transformFeedbackVaryings",m_transformFeedbackVaryings,3),M("getTransformFeedbackVarying",m_getTransformFeedbackVarying,2),
+    M("drawBuffers",m_drawBuffers,1),M("readBuffer",m_readBuffer,1),M("framebufferTextureLayer",m_framebufferTextureLayer,5),M("blitFramebuffer",m_blitFramebuffer,10),M("clearBufferfv",m_clearBufferfv,3),
+    M("texImage3D", m_texImage3D, 10), M("texSubImage3D", m_texSubImage3D, 11),
+    M("texStorage2D", m_texStorage2D, 5), M("texStorage3D", m_texStorage3D, 6),
+    M("createSampler", m_createSampler, 0), M("deleteSampler", m_deleteSampler, 1), M("isSampler", m_isSampler, 1),
+    M("bindSampler", m_bindSampler, 2), M("samplerParameteri", m_samplerParameter, 3), M("samplerParameterf", m_samplerParameter, 3), M("getSamplerParameter", m_getSamplerParameter, 2),
+    M("createQuery", m_createQuery, 0), M("deleteQuery", m_deleteQuery, 1), M("isQuery", m_isQuery, 1),
+    M("beginQuery", m_beginQuery, 2), M("endQuery", m_endQuery, 1), M("getQuery", m_getQuery, 2), M("getQueryParameter", m_getQueryParameter, 2),
+    M("fenceSync", m_fenceSync, 2), M("deleteSync", m_deleteSync, 1), M("isSync", m_isSync, 1),
+    M("clientWaitSync", m_clientWaitSync, 3), M("waitSync", m_waitSync, 3), M("getSyncParameter", m_getSyncParameter, 2),
     M("createVertexArray", m_createVertexArray, 0), M("bindVertexArray", m_bindVertexArray, 1),
     M("deleteVertexArray", m_deleteVertexArray, 1), M("isVertexArray", m_isVertexArray, 1),
     M("vertexAttribDivisor", m_vertexAttribDivisor, 2), M("drawArraysInstanced", m_drawArraysInstanced, 4),
@@ -885,6 +988,7 @@ static const JSCFunctionListEntry gl2_funcs[] = {
     M("getBufferSubData", m_getBufferSubData, 3),
 };
 static const struct { const char *n; int v; } consts2[] = {
+#include "webgl2_consts.inc"
     {"VERTEX_ARRAY_BINDING", 0x85B5}, {"VERTEX_ATTRIB_ARRAY_DIVISOR", 0x88FE},
     {"COPY_READ_BUFFER", GL_COPY_READ_BUFFER}, {"COPY_WRITE_BUFFER", GL_COPY_WRITE_BUFFER},
     {"COPY_READ_BUFFER_BINDING", GL_COPY_READ_BUFFER}, {"COPY_WRITE_BUFFER_BINDING", GL_COPY_WRITE_BUFFER},
@@ -947,8 +1051,8 @@ void webgl_init(JSContext *ctx)
     JSValue ctor2 = JS_NewCFunction2(ctx, illegal_ctor, "WebGL2RenderingContext", 0, JS_CFUNC_constructor, 0);
     for (int i = 0; consts[i].n; i++) JS_DefinePropertyValueStr(ctx, ctor2, consts[i].n, JS_NewInt32(ctx, consts[i].v), JS_PROP_ENUMERABLE);
     for (int i = 0; consts2[i].n; i++) {
-        JS_DefinePropertyValueStr(ctx, gl2_proto, consts2[i].n, JS_NewInt32(ctx, consts2[i].v), JS_PROP_ENUMERABLE);
-        JS_DefinePropertyValueStr(ctx, ctor2, consts2[i].n, JS_NewInt32(ctx, consts2[i].v), JS_PROP_ENUMERABLE);
+        JS_DefinePropertyValueStr(ctx, gl2_proto, consts2[i].n, (!strcmp(consts2[i].n,"INVALID_INDEX")?JS_NewUint32(ctx,(uint32_t)consts2[i].v):JS_NewInt32(ctx,consts2[i].v)), JS_PROP_ENUMERABLE);
+        JS_DefinePropertyValueStr(ctx, ctor2, consts2[i].n, (!strcmp(consts2[i].n,"INVALID_INDEX")?JS_NewUint32(ctx,(uint32_t)consts2[i].v):JS_NewInt32(ctx,consts2[i].v)), JS_PROP_ENUMERABLE);
     }
     JS_SetConstructor(ctx, ctor2, gl2_proto);
     JS_SetPropertyStr(ctx, global, "WebGL2RenderingContext", ctor2);

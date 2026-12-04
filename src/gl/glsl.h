@@ -6,7 +6,7 @@
 #define GLSL_H
 #include <stdint.h>
 
-enum { GK_VOID, GK_FLOAT, GK_INT, GK_BOOL, GK_SAMPLER2D, GK_SAMPLERCUBE, GK_STRUCT };
+enum { GK_VOID, GK_FLOAT, GK_INT, GK_BOOL, GK_SAMPLER2D, GK_SAMPLERCUBE, GK_STRUCT, GK_SAMPLER3D, GK_SAMPLERARRAY };
 
 typedef struct GType {
     uint8_t kind;   /* GK_* */
@@ -24,6 +24,8 @@ typedef struct GVar {
     GType type;
     int off;       /* float offset in the shader memory block */
     int storage;   /* GS_* */
+    char block[48];
+    int block_size, byte_offset, array_stride, matrix_stride;
     int location;  /* explicit ES 3.00 attribute location, -1 when absent */
 } GVar;
 
@@ -32,7 +34,7 @@ typedef struct GOp {
     int32_t d, a, b, c;
 } GOp;
 
-/* sampler callback: unit, coords (s,t[,r]), lod bias, out rgba */
+/* sampler callback: unit, mode (target + size/fetch/LOD flags), coords, LOD/bias, output */
 typedef void (*GSampleFn)(void *user, int unit, int cube, const float *coord, float bias, float *out);
 
 typedef struct GShader {
@@ -46,6 +48,7 @@ typedef struct GShader {
     int off_position, off_pointsize, off_fragcolor, off_fragcoord,
         off_frontfacing, off_pointcoord;
     int off_vertexid, off_instanceid;
+    int off_fragcolors[4];
     int writes_pointsize;
     int has_discard;
     int nsamplers_used;

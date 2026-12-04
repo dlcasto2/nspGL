@@ -196,7 +196,7 @@ static void expand(Compiler *C, const Tok *in, int n, TokVec *out, const char **
         }
         const char *dis2[MAX_DISABLED];
         int nd2 = ndis < MAX_DISABLED - 1 ? ndis : MAX_DISABLED - 1;
-        memcpy(dis2, disabled, nd2 * sizeof(char *));
+        if(nd2)memcpy(dis2, disabled, nd2 * sizeof(char *));
         dis2[nd2++] = m->name;
         expand(C, body.v, body.n, out, dis2, nd2, depth + 1);
         free(body.v);

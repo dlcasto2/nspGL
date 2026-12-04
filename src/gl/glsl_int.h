@@ -54,6 +54,8 @@ struct Node {
     NList list;         /* args / statements / declarators / params */
     TypeSpec ts;        /* declared type / ctor type / function return type */
     int qual;
+    const char *block_name;
+    int block_offset, block_size;
     Node *arrsize;      /* declarator array size */
     Node *init;         /* declarator initializer */
     Node *body;         /* function body */
@@ -65,6 +67,9 @@ typedef struct SDef { const char *name; SField f[32]; int nf; int size; } SDef;
 
 void nl_push(NList *l, Node *n);
 Node *glsl_parse(Compiler *C, TokVec *toks);
+
+int glsl_std140_align(Compiler *C, GType t);
+int glsl_std140_size(Compiler *C, GType t);
 
 /* ---------- interpreter opcodes ---------- */
 enum {
@@ -79,7 +84,7 @@ enum {
     OP_ANY, OP_ALL, OP_AND, OP_OR, OP_XOR,
     OP_JMP, OP_JZ, OP_JNZ, OP_KILL,
     OP_TEX, OP_TEXPROJ, OP_TEXCUBE,
-    OP_IDXLD, OP_IDXST, OP_MATDIAG, OP_MATRESIZE, OP_END
+    OP_IDXLD, OP_IDXST, OP_MATDIAG, OP_MATRESIZE, OP_MATRIX, OP_END
 };
 enum {
     UF_SIN, UF_COS, UF_TAN, UF_ASIN, UF_ACOS, UF_ATAN, UF_EXP, UF_LOG, UF_EXP2,

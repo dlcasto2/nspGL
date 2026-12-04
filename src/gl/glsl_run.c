@@ -124,24 +124,35 @@ int glsl_run(const GShader *s, float *m, GSampleFn sampler, void *user)
             for (i = 0; i < n; i++) dd += R[i] * I[i];
             for (i = 0; i < n; i++) d[i] = dd < 0 ? N[i] : -N[i];
             break; }
-        case OP_MATVEC: {   /* d = M * v, column-major */
-            const float *M = m + o->a, *v = m + o->b; float t[4];
-            for (int r = 0; r < n; r++) { float s = 0; for (int c = 0; c < n; c++) s += M[c * n + r] * v[c]; t[r] = s; }
-            for (i = 0; i < n; i++) d[i] = t[i];
-            break; }
-        case OP_VECMAT: {   /* d = v * M */
-            const float *v = m + o->a, *M = m + o->b; float t[4];
-            for (int c = 0; c < n; c++) { float s = 0; for (int r = 0; r < n; r++) s += v[r] * M[c * n + r]; t[c] = s; }
-            for (i = 0; i < n; i++) d[i] = t[i];
-            break; }
-        case OP_MATMAT: {
-            const float *A = m + o->a, *B = m + o->b; float t[16];
-            for (int c = 0; c < n; c++) for (int r = 0; r < n; r++) {
-                float s = 0; for (int k = 0; k < n; k++) s += A[k * n + r] * B[c * n + k];
-                t[c * n + r] = s;
+        case OP_MATVEC:{
+            const float*M=m+o->a,*v=m+o->b;float t[4];
+            for(int r=0;r<n;r++){float sum=0;for(int c=0;c<o->fl;c++)sum+=M[c*n+r]*v[c];t[r]=sum;}
+            memcpy(d,t,n*sizeof(float));break;
+        }
+        case OP_VECMAT:{
+            const float*v=m+o->a,*M=m+o->b;float t[4];
+            for(int c=0;c<n;c++){float sum=0;for(int r=0;r<o->fl;r++)sum+=v[r]*M[c*o->fl+r];t[c]=sum;}
+            memcpy(d,t,n*sizeof(float));break;
+        }
+        case OP_MATMAT:{
+            const float*A=m+o->a,*B=m+o->b;float t[16];
+            for(int c=0;c<o->fl;c++)for(int r=0;r<n;r++){float sum=0;for(int k=0;k<o->c;k++)sum+=A[k*n+r]*B[c*o->c+k];t[c*n+r]=sum;}
+            memcpy(d,t,n*o->fl*sizeof(float));break;
+        }
+        case OP_MATRIX:{
+            const float*a=m+o->a;float out[16]={0};
+            if(!o->c){for(int c=0;c<o->fl;c++)for(int r=0;r<n;r++)out[r*o->fl+c]=a[c*n+r];memcpy(d,out,n*o->fl*4);break;}
+            float aug[4][8]={{0}},det=1;int singular=0;
+            for(int r=0;r<n;r++)for(int c=0;c<n;c++){aug[r][c]=a[c*n+r];aug[r][c+n]=r==c;}
+            for(int c=0;c<n;c++){
+                int pivot=c;for(int r=c+1;r<n;r++)if(fabsf(aug[r][c])>fabsf(aug[pivot][c]))pivot=r;
+                if(aug[pivot][c]==0){singular=1;det=0;break;}
+                if(pivot!=c){for(int k=0;k<2*n;k++){float t=aug[c][k];aug[c][k]=aug[pivot][k];aug[pivot][k]=t;}det=-det;}
+                float div=aug[c][c];det*=div;for(int k=0;k<2*n;k++)aug[c][k]/=div;
+                for(int r=0;r<n;r++)if(r!=c){float factor=aug[r][c];for(int k=0;k<2*n;k++)aug[r][k]-=factor*aug[c][k];}
             }
-            for (i = 0; i < n * n; i++) d[i] = t[i];
-            break; }
+            if(o->c==1)d[0]=det;else{if(!singular)for(int c=0;c<n;c++)for(int r=0;r<n;r++)out[c*n+r]=aug[r][c+n];memcpy(d,out,n*n*4);}break;
+        }
         case OP_EQ: case OP_NE: {
             const float *a = m + o->a, *b = m + o->b; int eq = 1;
             for (i = 0; i < n; i++) if (a[i] != b[i]) { eq = 0; break; }
@@ -159,8 +170,9 @@ int glsl_run(const GShader *s, float *m, GSampleFn sampler, void *user)
             float crd[3]; const float *c = m + o->b;
             float bias = o->c >= 0 ? m[o->c] : 0.0f;
             if (o->op == OP_TEXPROJ) { float q = c[n - 1]; if (q == 0) q = 1e-20f; crd[0] = c[0] / q; crd[1] = c[1] / q; crd[2] = 0; }
-            else { crd[0] = c[0]; crd[1] = c[1]; crd[2] = o->op == OP_TEXCUBE ? c[2] : 0; }
-            if (sampler) sampler(user, (int)m[o->a], o->op == OP_TEXCUBE, crd, bias, d);
+            else if (o->fl & 16) { crd[0]=crd[1]=crd[2]=0; }
+            else { crd[0] = c[0]; crd[1] = c[1]; crd[2] = n >= 3 ? c[2] : 0; }
+            if (sampler) sampler(user, (int)m[o->a], o->op == OP_TEXCUBE ? 1 : o->fl, crd, bias, d);
             else { d[0] = d[1] = d[2] = 0; d[3] = 1; }
             break; }
         case OP_IDXLD: {
@@ -173,17 +185,12 @@ int glsl_run(const GShader *s, float *m, GSampleFn sampler, void *user)
             const float *a = m + o->a; float *dd = d + k * n;
             for (i = 0; i < n; i++) dd[i] = a[i];
             break; }
-        case OP_MATDIAG: {
-            float v = m[o->a];
-            for (i = 0; i < n * n; i++) d[i] = 0;
-            for (i = 0; i < n; i++) d[i * n + i] = v;
-            break; }
-        case OP_MATRESIZE: {
-            const float *a = m + o->a; int sn = o->c; float t[16];
-            for (int c = 0; c < n; c++) for (int r = 0; r < n; r++)
-                t[c * n + r] = (c < sn && r < sn) ? a[c * sn + r] : (c == r ? 1.0f : 0.0f);
-            for (i = 0; i < n * n; i++) d[i] = t[i];
-            break; }
+        case OP_MATDIAG:{float v=m[o->a];for(i=0;i<n*o->fl;i++)d[i]=0;for(i=0;i<n&&i<o->fl;i++)d[i*n+i]=v;break;}
+        case OP_MATRESIZE:{
+            const float*a=m+o->a;int sc=o->c&255,sr=o->c>>8;float t[16];
+            for(int c=0;c<o->fl;c++)for(int r=0;r<n;r++)t[c*n+r]=c<sc&&r<sr?a[c*sr+r]:c==r?1.f:0.f;
+            memcpy(d,t,n*o->fl*4);break;
+        }
         default:
             return -1;
         }

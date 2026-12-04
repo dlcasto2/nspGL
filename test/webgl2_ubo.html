@@ -1,0 +1,28 @@
+<!doctype html><html><body><canvas id="c" width="16" height="16"></canvas><script>
+function check(v,label){if(!v)throw new Error(label);}
+const gl=document.getElementById('c').getContext('webgl2',{depth:false});
+function shader(type,s){const sh=gl.createShader(type);gl.shaderSource(sh,s);gl.compileShader(sh);check(gl.getShaderParameter(sh,gl.COMPILE_STATUS),gl.getShaderInfoLog(sh));return sh;}
+const vs=shader(gl.VERTEX_SHADER,'#version 300 es\nvoid main(){vec2 p=vec2(-1.);if(gl_VertexID==1)p=vec2(3.,-1.);if(gl_VertexID==2)p=vec2(-1.,3.);gl_Position=vec4(p,0.,1.);}');
+const fs=shader(gl.FRAGMENT_SHADER,'#version 300 es\nprecision mediump float;layout(std140) uniform Settings { vec4 tint;float gain;vec2 offset;mat3 basis;float weights[2]; } u;out vec4 c;void main(){vec3 b=u.basis*vec3(1.);c=vec4(u.tint.rgb*u.gain+b*.1+vec3(u.offset,u.weights[1]),1.);}');
+let p=gl.createProgram();gl.attachShader(p,vs);gl.attachShader(p,fs);gl.linkProgram(p);check(gl.getProgramParameter(p,gl.LINK_STATUS),gl.getProgramInfoLog(p));gl.useProgram(p);
+check(gl.getProgramParameter(p,gl.ACTIVE_UNIFORM_BLOCKS)===1,'block count');
+const block=gl.getUniformBlockIndex(p,'Settings');check(block===0&&gl.getActiveUniformBlockName(p,block)==='Settings','block name');
+check(gl.getActiveUniformBlockParameter(p,block,gl.UNIFORM_BLOCK_DATA_SIZE)===112,'std140 size');
+const indices=gl.getUniformIndices(p,['Settings.tint','Settings.gain','Settings.offset','Settings.basis','Settings.weights']);
+const offsets=gl.getActiveUniforms(p,indices,gl.UNIFORM_OFFSET);check(offsets.join(',')==='0,16,24,32,80','std140 offsets: '+offsets);
+check(gl.getActiveUniforms(p,[indices[3]],gl.UNIFORM_MATRIX_STRIDE)[0]===16,'matrix stride');check(gl.getActiveUniforms(p,[indices[4]],gl.UNIFORM_ARRAY_STRIDE)[0]===16,'array stride');
+check(gl.getUniformLocation(p,'Settings.tint')===null,'block uniforms have no location');
+const buffer=gl.createBuffer();gl.bindBuffer(gl.UNIFORM_BUFFER,buffer);const data=new Float32Array(28);data.set([1,0,0,1]);data[4]=.5;data[6]=.1;data[7]=.2;data[8]=1;data[13]=1;data[18]=1;data[24]=.3;
+gl.bufferData(gl.UNIFORM_BUFFER,data,gl.DYNAMIC_DRAW);gl.bindBufferBase(gl.UNIFORM_BUFFER,3,buffer);gl.uniformBlockBinding(p,block,3);
+check(gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING,3)===buffer&&gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE,3)===112,'indexed buffer binding');
+check(gl.getActiveUniformBlockParameter(p,block,gl.UNIFORM_BLOCK_BINDING)===3,'block binding');
+gl.drawArrays(gl.TRIANGLES,0,3);let pixel=new Uint8Array(4);gl.readPixels(4,4,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+check(Math.abs(pixel[0]-179)<=1&&Math.abs(pixel[1]-77)<=1&&Math.abs(pixel[2]-102)<=1,'UBO color: '+pixel);
+gl.bindBufferRange(gl.UNIFORM_BUFFER,3,buffer,1,112);check(gl.getError()===gl.INVALID_VALUE,'range alignment');
+gl.bindBufferRange(gl.UNIFORM_BUFFER,3,buffer,0,16);gl.drawArrays(gl.TRIANGLES,0,3);check(gl.getError()===gl.INVALID_OPERATION,'short binding rejected');
+gl.bindBufferBase(gl.UNIFORM_BUFFER,3,buffer);gl.bufferSubData(gl.UNIFORM_BUFFER,16,new Float32Array([.25]));gl.drawArrays(gl.TRIANGLES,0,3);gl.readPixels(4,4,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);check(Math.abs(pixel[0]-115)<=1,'updated UBO');
+// Anonymous blocks expose members in the global shader scope.
+const anonymous=shader(gl.FRAGMENT_SHADER,'#version 300 es\nprecision mediump float;layout(std140)uniform Color {vec4 tint;};out vec4 c;void main(){c=tint;}');
+const p2=gl.createProgram();gl.attachShader(p2,vs);gl.attachShader(p2,anonymous);gl.linkProgram(p2);check(gl.getProgramParameter(p2,gl.LINK_STATUS),gl.getProgramInfoLog(p2));gl.useProgram(p2);gl.bindBufferBase(gl.UNIFORM_BUFFER,0,buffer);gl.drawArrays(gl.TRIANGLES,0,3);gl.readPixels(4,4,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);check(pixel[0]===255&&pixel[1]===0,'anonymous block');
+check(gl.getError()===gl.NO_ERROR,'UBO errors');console.log('WEBGL2 UBO PASS');
+</script></body></html>

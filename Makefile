@@ -65,7 +65,7 @@ clean:
 -include $(HOBJ:.o=.d) $(NOBJ:.o=.d)
 
 # Renderer checks plus an end-to-end page through the real JS/DOM binding.
-build/t-webgl2: test/t_webgl2.c $(SRC_GL) src/gl/sgl.h src/gl/glsl.h src/gl/glsl_int.h
+build/t-webgl2: test/t_webgl2.c src/gl/texture_storage.inc $(SRC_GL) src/gl/sgl.h src/gl/glsl.h src/gl/glsl_int.h
 	@mkdir -p build
 	$(HCC) $(HOPT) test/t_webgl2.c $(SRC_GL) -o $@ -lm
 
