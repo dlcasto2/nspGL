@@ -236,7 +236,7 @@ FN(n_parseHTML)
     JS_FreeCString(ctx, s);
     return r;
 }
-FN(n_createWebGL) { PG pg->dirty = 1; return webgl_create(ctx, argv[0], argc > 1 ? argv[1] : JS_UNDEFINED); }
+FN(n_createWebGL) { PG int32_t version = 1; if (argc > 2) JS_ToInt32(ctx, &version, argv[2]); pg->dirty = 1; return webgl_create(ctx, argv[0], argc > 1 ? argv[1] : JS_UNDEFINED, version); }
 FN(n_create2D) { PG pg->dirty = 1; return canvas2d_create(ctx, argv[0]); }
 FN(n_alert)
 {

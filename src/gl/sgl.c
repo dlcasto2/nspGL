@@ -38,6 +38,8 @@ SGL *sgl_create(int vw, int vh, int rw, int rh, int depth, int alpha)
     g->w = rw > 0 ? rw : 1; g->h = rh > 0 ? rh : 1;
     g->has_depth = depth; g->has_alpha = alpha;
     alloc_default(g);
+    g->version = 1;
+    g->default_draw_buffer = g->default_read_buffer = GL_BACK;
     g->clear_depth = 1.0f;
     g->viewport[2] = vw; g->viewport[3] = vh;
     g->scissor[2] = vw; g->scissor[3] = vh;
@@ -62,12 +64,18 @@ void sgl_resize(SGL *g, int vw, int vh, int rw, int rh)
     alloc_default(g);
 }
 
-static void free_tex(SGLTexture *t) { if (!t) return; free(t->px); for (int i = 0; i < 6; i++) free(t->face[i]); free(t); }
+static void free_tex(SGLTexture *t) {
+    if (!t) return;
+    free(t->px); for (int i = 0; i < 6; i++) free(t->face[i]);
+    for (int l = 1; l < SGL_MAX_LEVELS; l++) for (int f = 0; f < 6; f++) free(t->mip[l].px[f]);
+    free(t);
+}
 static void free_prog_link(SGLProgram *p)
 {
     glsl_free(p->v); glsl_free(p->f); p->v = p->f = NULL;
     free(p->vmem); free(p->fmem); p->vmem = p->fmem = NULL;
     free(p->attrs); free(p->unis); p->attrs = NULL; p->unis = NULL; p->nattrs = p->nunis = 0;
+    p->nblocks=0;memset(p->blocks,0,sizeof p->blocks);
     free(p->vary_vs); free(p->vary_fs); p->vary_vs = p->vary_fs = NULL; p->nvary = 0;
 }
 
@@ -79,11 +87,15 @@ void sgl_destroy(SGL *g)
     for (int i = 0; i < g->shaders.n; i++) { SGLShader *s = g->shaders.v[i]; if (s) { free(s->src); free(s->log); free(s); } }
     for (int i = 0; i < g->programs.n; i++) {
         SGLProgram *p = g->programs.v[i];
-        if (p) { free_prog_link(p); free(p->log); for (int k = 0; k < SGL_MAX_ATTRIBS; k++) free(p->bind_names[k]); free(p); }
+        if (p) { free_prog_link(p); free(p->log); for (int k = 0; k < SGL_MAX_ATTRIBS; k++) free(p->bind_names[k]);for(int k=0;k<64;k++)free(p->feedback_names[k]); free(p); }
     }
     for (int i = 0; i < g->framebuffers.n; i++) free(g->framebuffers.v[i]);
     for (int i = 0; i < g->renderbuffers.n; i++) { SGLRenderbuffer *r = g->renderbuffers.v[i]; if (r) { free(r->depth); free(r->color); free(r); } }
     free(g->buffers.v); free(g->textures.v); free(g->shaders.v); free(g->programs.v); free(g->framebuffers.v); free(g->renderbuffers.v);
+    for (int i = 0; i < g->vertex_arrays.n; i++) free(g->vertex_arrays.v[i]);
+    free(g->vertex_arrays.v);
+    SGLObjTab *extra[]={&g->samplers,&g->queries,&g->syncs,&g->feedbacks};
+    for(int k=0;k<4;k++){for(int i=0;i<extra[k]->n;i++)free(extra[k]->v[i]);free(extra[k]->v);}
     free(g->color); free(g->depth); free(g->vcache); free(g->vdone);
     free(g);
 }
@@ -95,6 +107,20 @@ void sgl_delete_buffer(SGL *g, int id)
     SGLBuffer *b = sgl_obj(&g->buffers, id);
     if (!b) return;
     free(b->data); free(b); obj_clear(&g->buffers, id);
+    if(g->feedback_buffer==id)g->feedback_buffer=0;
+    for(int k=-1;k<g->feedbacks.n;k++){SGLTransformFeedback*f=k<0?&g->default_feedback:g->feedbacks.v[k];if(f)for(int i=0;i<4;i++)if(f->ranges[i].buffer==id)f->ranges[i]=(SGLBufferRange){0};}
+    if(g->uniform_buffer==id)g->uniform_buffer=0;
+    for(int i=0;i<SGL_MAX_UBO_BINDINGS;i++)if(g->uniform_bindings[i].buffer==id)g->uniform_bindings[i]=(SGLBufferRange){0};
+    if (g->pixel_pack_buffer == id) g->pixel_pack_buffer = 0;
+    if (g->pixel_unpack_buffer == id) g->pixel_unpack_buffer = 0;
+    if (g->copy_read_buffer == id) g->copy_read_buffer = 0;
+    if (g->copy_write_buffer == id) g->copy_write_buffer = 0;
+    for (int k = -1; k < g->vertex_arrays.n; k++) {
+        SGLVertexArray *v = k < 0 ? &g->default_vao : g->vertex_arrays.v[k];
+        if (!v) continue;
+        if (v->element_buffer == id) v->element_buffer = 0;
+        for (int i = 0; i < SGL_MAX_ATTRIBS; i++) if (v->attr[i].buffer == id) v->attr[i].buffer = 0;
+    }
     if (g->array_buffer == id) g->array_buffer = 0;
     if (g->element_buffer == id) g->element_buffer = 0;
     for (int i = 0; i < SGL_MAX_ATTRIBS; i++) if (g->attr[i].buffer == id) g->attr[i].buffer = 0;
@@ -103,11 +129,19 @@ void sgl_bind_buffer(SGL *g, int target, int id)
 {
     if (target == GL_ARRAY_BUFFER) g->array_buffer = id;
     else if (target == GL_ELEMENT_ARRAY_BUFFER) g->element_buffer = id;
+    else if(target==GL_TRANSFORM_FEEDBACK_BUFFER)g->feedback_buffer=id;
+    else if(target==GL_UNIFORM_BUFFER)g->uniform_buffer=id;
+    else if (target == GL_PIXEL_PACK_BUFFER) g->pixel_pack_buffer = id;
+    else if (target == GL_PIXEL_UNPACK_BUFFER) g->pixel_unpack_buffer = id;
+    else if (target == GL_COPY_READ_BUFFER) g->copy_read_buffer = id;
+    else if (target == GL_COPY_WRITE_BUFFER) g->copy_write_buffer = id;
     else sgl_set_error(g, GL_INVALID_ENUM);
 }
 static SGLBuffer *bound_buf(SGL *g, int target)
 {
-    int id = target == GL_ARRAY_BUFFER ? g->array_buffer : target == GL_ELEMENT_ARRAY_BUFFER ? g->element_buffer : -1;
+    int id = target == GL_ARRAY_BUFFER ? g->array_buffer : target == GL_ELEMENT_ARRAY_BUFFER ? g->element_buffer :
+             target == GL_COPY_READ_BUFFER ? g->copy_read_buffer : target == GL_COPY_WRITE_BUFFER ? g->copy_write_buffer :
+             target==GL_TRANSFORM_FEEDBACK_BUFFER?g->feedback_buffer:target==GL_UNIFORM_BUFFER?g->uniform_buffer:target == GL_PIXEL_PACK_BUFFER ? g->pixel_pack_buffer : target == GL_PIXEL_UNPACK_BUFFER ? g->pixel_unpack_buffer : -1;
     if (id < 0) { sgl_set_error(g, GL_INVALID_ENUM); return NULL; }
     SGLBuffer *b = sgl_obj(&g->buffers, id);
     if (!b) sgl_set_error(g, GL_INVALID_OPERATION);
@@ -127,14 +161,66 @@ void sgl_buffer_sub_data(SGL *g, int target, int offset, const void *data, int s
 {
     SGLBuffer *b = bound_buf(g, target);
     if (!b) return;
-    if (offset < 0 || offset + size > b->size) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (offset < 0 || size < 0 || offset > b->size || size > b->size - offset) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     memcpy(b->data + offset, data, size);
+}
+
+void sgl_copy_buffer_sub_data(SGL *g, int rt, int wt, int ro, int wo, int size)
+{
+    SGLBuffer *r = bound_buf(g, rt), *w = bound_buf(g, wt);
+    if (!r || !w) return;
+    if (ro < 0 || wo < 0 || size < 0 || ro > r->size || size > r->size - ro || wo > w->size || size > w->size - wo) {
+        sgl_set_error(g, GL_INVALID_VALUE); return;
+    }
+    if (r == w && size && ro < wo + size && wo < ro + size) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (size) memcpy(w->data + wo, r->data + ro, size);
+}
+void sgl_get_buffer_sub_data(SGL *g, int target, int offset, void *out, int size)
+{
+    SGLBuffer *b = bound_buf(g, target);
+    if (!b) return;
+    if (offset < 0 || size < 0 || offset > b->size || size > b->size - offset) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (size) memcpy(out, b->data + offset, size);
+}
+
+/* VAOs save array state and the index binding; generic values are context state. */
+int sgl_create_vertex_array(SGL *g)
+{
+    SGLVertexArray *v = calloc(1, sizeof *v);
+    if (!v) { sgl_set_error(g, 0x505); return 0; }
+    for (int i = 0; i < SGL_MAX_ATTRIBS; i++) { v->attr[i].size = 4; v->attr[i].type = GL_FLOAT; }
+    return sgl_create_obj(g, &g->vertex_arrays, v);
+}
+void sgl_bind_vertex_array(SGL *g, int id)
+{
+    SGLVertexArray *next = id ? sgl_obj(&g->vertex_arrays, id) : &g->default_vao;
+    if (!next) { sgl_set_error(g, GL_INVALID_OPERATION); return; }
+    SGLVertexArray *old = g->vertex_array ? sgl_obj(&g->vertex_arrays, g->vertex_array) : &g->default_vao;
+    memcpy(old->attr, g->attr, sizeof g->attr); old->element_buffer = g->element_buffer;
+    for (int i = 0; i < SGL_MAX_ATTRIBS; i++) {
+        float generic[4]; memcpy(generic, g->attr[i].generic, sizeof generic);
+        g->attr[i] = next->attr[i]; memcpy(g->attr[i].generic, generic, sizeof generic);
+    }
+    g->element_buffer = next->element_buffer; g->vertex_array = id;
+}
+void sgl_delete_vertex_array(SGL *g, int id)
+{
+    SGLVertexArray *v = sgl_obj(&g->vertex_arrays, id);
+    if (!v) return;
+    if (g->vertex_array == id) sgl_bind_vertex_array(g, 0);
+    free(v); obj_clear(&g->vertex_arrays, id);
+}
+void sgl_attrib_divisor(SGL *g, int i, unsigned divisor)
+{
+    if (i < 0 || i >= SGL_MAX_ATTRIBS) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    g->attr[i].divisor = divisor;
 }
 
 /* ---------------- textures ---------------- */
 int sgl_create_texture(SGL *g)
 {
     SGLTexture *t = calloc(1, sizeof(SGLTexture));
+    t->d = 1; t->wrapr = GL_REPEAT; t->max_level = 1000; t->min_lod = -1000; t->max_lod = 1000;
     t->minf = GL_NEAREST_MIPMAP_LINEAR; t->magf = GL_LINEAR; t->wraps = t->wrapt = GL_REPEAT;
     return sgl_create_obj(g, &g->textures, t);
 }
@@ -143,7 +229,7 @@ void sgl_delete_texture(SGL *g, int id)
     SGLTexture *t = sgl_obj(&g->textures, id);
     if (!t) return;
     free_tex(t); obj_clear(&g->textures, id);
-    for (int i = 0; i < SGL_MAX_UNITS; i++) { if (g->tex2d[i] == id) g->tex2d[i] = 0; if (g->texcube[i] == id) g->texcube[i] = 0; }
+    for (int i = 0; i < SGL_MAX_UNITS; i++) { if (g->tex3d[i] == id) g->tex3d[i] = 0; if (g->texarray[i] == id) g->texarray[i] = 0; if (g->tex2d[i] == id) g->tex2d[i] = 0; if (g->texcube[i] == id) g->texcube[i] = 0; }
 }
 void sgl_bind_texture(SGL *g, int target, int id)
 {
@@ -154,12 +240,16 @@ void sgl_bind_texture(SGL *g, int target, int id)
     }
     if (target == GL_TEXTURE_2D) g->tex2d[g->active_unit] = id;
     else if (target == GL_TEXTURE_CUBE_MAP) g->texcube[g->active_unit] = id;
+    else if (target == GL_TEXTURE_3D) g->tex3d[g->active_unit] = id;
+    else if (target == GL_TEXTURE_2D_ARRAY) g->texarray[g->active_unit] = id;
     else sgl_set_error(g, GL_INVALID_ENUM);
 }
-static SGLTexture *bound_tex(SGL *g, int target)
+SGLTexture *sgl_bound_texture(SGL *g, int target)
 {
     int id;
     if (target == GL_TEXTURE_2D) id = g->tex2d[g->active_unit];
+    else if (target == GL_TEXTURE_3D) id = g->tex3d[g->active_unit];
+    else if (target == GL_TEXTURE_2D_ARRAY) id = g->texarray[g->active_unit];
     else if (target == GL_TEXTURE_CUBE_MAP || (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target < GL_TEXTURE_CUBE_MAP_POSITIVE_X + 6))
         id = g->texcube[g->active_unit];
     else { sgl_set_error(g, GL_INVALID_ENUM); return NULL; }
@@ -169,13 +259,18 @@ static SGLTexture *bound_tex(SGL *g, int target)
 }
 void sgl_tex_parameter(SGL *g, int target, int pname, int v)
 {
-    SGLTexture *t = bound_tex(g, target);
+    SGLTexture *t = sgl_bound_texture(g, target);
     if (!t) return;
     switch (pname) {
     case GL_TEXTURE_MIN_FILTER: t->minf = v; break;
     case GL_TEXTURE_MAG_FILTER: t->magf = v; break;
     case GL_TEXTURE_WRAP_S: t->wraps = v; break;
     case GL_TEXTURE_WRAP_T: t->wrapt = v; break;
+    case GL_TEXTURE_WRAP_R: t->wrapr = v; break;
+    case 0x813C: if (v < 0) sgl_set_error(g, GL_INVALID_VALUE); else t->base_level = v; break;
+    case 0x813D: if (v < 0) sgl_set_error(g, GL_INVALID_VALUE); else t->max_level = v; break;
+    case 0x813A: t->min_lod = (float)v; break;
+    case 0x813B: t->max_lod = (float)v; break;
     default: sgl_set_error(g, GL_INVALID_ENUM);
     }
 }
@@ -185,8 +280,8 @@ static inline uint32_t pack(int r, int gg, int b, int a) { return (uint32_t)r | 
 static int fmt_bpp(int fmt, int type)
 {
     if (type == GL_UNSIGNED_SHORT_5_6_5 || type == GL_UNSIGNED_SHORT_4_4_4_4 || type == GL_UNSIGNED_SHORT_5_5_5_1) return 2;
-    int ch = fmt == GL_RGBA ? 4 : fmt == GL_RGB ? 3 : fmt == GL_LUMINANCE_ALPHA ? 2 : 1;
-    int sz = type == GL_FLOAT ? 4 : (type == GL_HALF_FLOAT_OES || type == GL_UNSIGNED_SHORT) ? 2 : 1;
+    int ch = fmt == GL_RGBA ? 4 : fmt == GL_RGB ? 3 : (fmt == GL_LUMINANCE_ALPHA || fmt == GL_RG) ? 2 : 1;
+    int sz = type == GL_FLOAT ? 4 : (type == GL_HALF_FLOAT_OES || type == GL_HALF_FLOAT || type == GL_UNSIGNED_SHORT) ? 2 : 1;
     return ch * sz;
 }
 static float half2f(uint16_t h)
@@ -213,15 +308,17 @@ static uint32_t conv_px(const uint8_t *s, int fmt, int type)
         uint16_t v = s[0] | (s[1] << 8);
         return pack(((v >> 11) & 31) * 255 / 31, ((v >> 6) & 31) * 255 / 31, ((v >> 1) & 31) * 255 / 31, (v & 1) * 255);
     }
-    int ch = fmt == GL_RGBA ? 4 : fmt == GL_RGB ? 3 : fmt == GL_LUMINANCE_ALPHA ? 2 : 1;
+    int ch = fmt == GL_RGBA ? 4 : fmt == GL_RGB ? 3 : (fmt == GL_LUMINANCE_ALPHA || fmt == GL_RG) ? 2 : 1;
     int v[4];
     for (int i = 0; i < ch; i++) {
         if (type == GL_FLOAT) { float f; memcpy(&f, s + i * 4, 4); v[i] = cl8f(f); }
-        else if (type == GL_HALF_FLOAT_OES) { uint16_t h = s[i * 2] | (s[i * 2 + 1] << 8); v[i] = cl8f(half2f(h)); }
+        else if (type == GL_HALF_FLOAT_OES || type == GL_HALF_FLOAT) { uint16_t h = s[i * 2] | (s[i * 2 + 1] << 8); v[i] = cl8f(half2f(h)); }
         else v[i] = s[i];
     }
     switch (fmt) {
     case GL_RGBA: c[0] = v[0]; c[1] = v[1]; c[2] = v[2]; c[3] = v[3]; break;
+    case GL_RG: c[0] = v[0]; c[1] = v[1]; break;
+    case GL_RED: c[0] = v[0]; break;
     case GL_RGB: c[0] = v[0]; c[1] = v[1]; c[2] = v[2]; break;
     case GL_LUMINANCE: c[0] = c[1] = c[2] = v[0]; break;
     case GL_LUMINANCE_ALPHA: c[0] = c[1] = c[2] = v[0]; c[3] = v[1]; break;
@@ -236,111 +333,45 @@ static uint32_t premul(uint32_t p)
     return pack((p & 255) * a / 255, ((p >> 8) & 255) * a / 255, ((p >> 16) & 255) * a / 255, a);
 }
 
-static uint32_t **tex_level_ptr(SGLTexture *t, int target)
-{
-    if (target == GL_TEXTURE_2D) return &t->px;
-    return &t->face[target - GL_TEXTURE_CUBE_MAP_POSITIVE_X];
-}
-
-void sgl_tex_image(SGL *g, int target, int level, int ifmt, int w, int h, int fmt, int type, const void *data)
-{
-    (void)ifmt;
-    SGLTexture *t = bound_tex(g, target);
-    if (!t) return;
-    if (level != 0) return;   /* mip levels ignored */
-    if (w < 0 || h < 0 || w > 4096 || h > 4096) { sgl_set_error(g, GL_INVALID_VALUE); return; }
-    uint32_t **pp = tex_level_ptr(t, target);
-    free(*pp);
-    *pp = calloc((size_t)(w ? w : 1) * (h ? h : 1), 4);
-    if (target == GL_TEXTURE_2D) { t->w = w; t->h = h; } else { t->fw = w; t->fh = h; }
-    if (!data || !*pp) return;
-    int bpp = fmt_bpp(fmt, type);
-    int stride = w * bpp;
-    int al = g->unpack_align;
-    if (al > 1) stride = (stride + al - 1) / al * al;
-    const uint8_t *src = data;
-    for (int y = 0; y < h; y++) {
-        int dy = g->unpack_flip_y ? h - 1 - y : y;
-        const uint8_t *s = src + (size_t)y * stride;
-        uint32_t *d = *pp + (size_t)dy * w;
-        if (fmt == GL_RGBA && type == GL_UNSIGNED_BYTE && !g->unpack_premul) memcpy(d, s, w * 4);
-        else for (int x = 0; x < w; x++) { uint32_t p = conv_px(s + x * bpp, fmt, type); d[x] = g->unpack_premul ? premul(p) : p; }
-    }
-}
-
-void sgl_tex_sub_image(SGL *g, int target, int level, int x0, int y0, int w, int h, int fmt, int type, const void *data)
-{
-    SGLTexture *t = bound_tex(g, target);
-    if (!t || level != 0 || !data) return;
-    uint32_t *px = *tex_level_ptr(t, target);
-    int tw = target == GL_TEXTURE_2D ? t->w : t->fw, th = target == GL_TEXTURE_2D ? t->h : t->fh;
-    if (!px || x0 < 0 || y0 < 0 || x0 + w > tw || y0 + h > th) { sgl_set_error(g, GL_INVALID_VALUE); return; }
-    int bpp = fmt_bpp(fmt, type);
-    int stride = w * bpp, al = g->unpack_align;
-    if (al > 1) stride = (stride + al - 1) / al * al;
-    const uint8_t *src = data;
-    for (int y = 0; y < h; y++) {
-        int sy = g->unpack_flip_y ? h - 1 - y : y;
-        const uint8_t *s = src + (size_t)sy * stride;
-        uint32_t *d = px + (size_t)(y0 + y) * tw + x0;
-        for (int x = 0; x < w; x++) { uint32_t p = conv_px(s + x * bpp, fmt, type); d[x] = g->unpack_premul ? premul(p) : p; }
-    }
-}
-
-void sgl_tex_image_rgba(SGL *g, int target, int level, int w, int h, const uint8_t *rgba, int fmt)
-{
-    /* HTML image: top row first; WebGL uploads first row as t=0 unless FLIP_Y */
-    SGLTexture *t = bound_tex(g, target);
-    if (!t || level != 0) return;
-    uint32_t **pp = tex_level_ptr(t, target);
-    free(*pp);
-    *pp = malloc((size_t)w * h * 4);
-    if (!*pp) return;
-    if (target == GL_TEXTURE_2D) { t->w = w; t->h = h; } else { t->fw = w; t->fh = h; }
-    for (int y = 0; y < h; y++) {
-        int dy = g->unpack_flip_y ? h - 1 - y : y;
-        const uint32_t *s = (const uint32_t *)(rgba + (size_t)y * w * 4);
-        uint32_t *d = *pp + (size_t)dy * w;
-        for (int x = 0; x < w; x++) {
-            uint32_t p = s[x];
-            if (fmt == GL_RGB) p |= 0xFF000000u;
-            else if (fmt == GL_LUMINANCE) { int l = p & 255; p = pack(l, l, l, 255); }
-            else if (fmt == GL_ALPHA) p &= 0xFF000000u;
-            if (g->unpack_premul) p = premul(p);
-            d[x] = p;
-        }
-    }
-}
-
-void sgl_generate_mipmap(SGL *g, int target) { (void)bound_tex(g, target); }
+#include "texture_storage.inc"
 
 /* ---------------- render target ---------------- */
-typedef struct RT { int w, h; uint32_t *color; float *depth; float sx, sy; int isdef; } RT;
+typedef struct RT { int w, h; uint32_t *color, *colors[SGL_MAX_DRAW_BUFFERS], *read_color; float *depth; float sx, sy; int isdef; } RT;
 
+static uint32_t *attachment_pixels(SGL *g, SGLAttachment *a, int *w, int *h)
+{
+    SGLTexture*t=sgl_obj(&g->textures,a->tex);
+    if(t){
+        int d;if(a->level<0||a->level>=SGL_MAX_LEVELS)return NULL;
+        level_dims(t,a->level,w,h,&d);
+        int target=a->target?a->target:t->target;
+        uint32_t *px=*level_ptr(t,target,a->level);
+        if(a->layer<0||a->layer>=d)return NULL;
+        return px?px+(size_t)a->layer*(*w)*(*h):NULL;
+    }
+    SGLRenderbuffer*r=sgl_obj(&g->renderbuffers,a->rb);
+    if(r){*w=r->w;*h=r->h;return r->color;}
+    return NULL;
+}
 static void get_rt(SGL *g, RT *rt)
 {
-    memset(rt, 0, sizeof *rt);
-    rt->sx = rt->sy = 1;
-    if (!g->framebuffer) {
-        rt->w = g->w; rt->h = g->h; rt->color = g->color; rt->depth = g->depth;
-        rt->sx = g->sx; rt->sy = g->sy; rt->isdef = 1;
+    memset(rt,0,sizeof *rt);rt->sx=rt->sy=1;
+    if(!g->framebuffer){
+        rt->w=g->w;rt->h=g->h;rt->color=g->color;rt->depth=g->depth;rt->sx=g->sx;rt->sy=g->sy;rt->isdef=1;
+        if(g->default_draw_buffer)rt->colors[0]=g->color;
+        if(g->default_read_buffer)rt->read_color=g->color;
         return;
     }
-    SGLFramebuffer *f = sgl_obj(&g->framebuffers, g->framebuffer);
-    if (!f) return;
-    SGLTexture *t = sgl_obj(&g->textures, f->color_tex);
-    if (t) {
-        if (f->color_tex_face) { rt->color = t->face[f->color_tex_face - GL_TEXTURE_CUBE_MAP_POSITIVE_X]; rt->w = t->fw; rt->h = t->fh; }
-        else { rt->color = t->px; rt->w = t->w; rt->h = t->h; }
-    } else {
-        SGLRenderbuffer *r = sgl_obj(&g->renderbuffers, f->color_rb);
-        if (r) { rt->color = r->color; rt->w = r->w; rt->h = r->h; }
+    SGLFramebuffer*f=sgl_obj(&g->framebuffers,g->framebuffer);if(!f)return;
+    uint32_t *attachments[SGL_MAX_DRAW_BUFFERS]={0};
+    for(int i=0;i<SGL_MAX_DRAW_BUFFERS;i++){
+        int w=0,h=0;attachments[i]=attachment_pixels(g,&f->color[i],&w,&h);
+        if(attachments[i]){if(!rt->color){rt->w=w;rt->h=h;rt->color=attachments[i];}else if(w!=rt->w||h!=rt->h){memset(rt,0,sizeof*rt);return;}}
     }
-    SGLRenderbuffer *d = sgl_obj(&g->renderbuffers, f->depth_rb);
-    if (d && d->depth && (!rt->color || (d->w == rt->w && d->h == rt->h))) {
-        rt->depth = d->depth;
-        if (!rt->color) { rt->w = d->w; rt->h = d->h; }
-    }
+    for(int i=0;i<SGL_MAX_DRAW_BUFFERS;i++){int a=f->draw_buffers[i]-GL_COLOR_ATTACHMENT0;if(a>=0&&a<SGL_MAX_DRAW_BUFFERS)rt->colors[i]=attachments[a];}
+    int rd=f->read_buffer-GL_COLOR_ATTACHMENT0;if(rd>=0&&rd<SGL_MAX_DRAW_BUFFERS)rt->read_color=attachments[rd];
+    SGLRenderbuffer*d=sgl_obj(&g->renderbuffers,f->depth_rb);
+    if(d&&d->depth){if(rt->color&&(d->w!=rt->w||d->h!=rt->h)){memset(rt,0,sizeof*rt);return;}rt->depth=d->depth;if(!rt->color){rt->w=d->w;rt->h=d->h;}}
 }
 
 void sgl_copy_tex_image(SGL *g, int target, int level, int x, int y, int w, int h)
@@ -378,8 +409,9 @@ void sgl_compile_shader(SGL *g, int id)
     SGLShader *s = sgl_obj(&g->shaders, id);
     if (!s) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     GShader *gs = glsl_compile(s->src, s->type == GL_FRAGMENT_SHADER);
-    s->compiled = 1; s->compile_ok = gs->ok;
+    s->compiled = 1; s->compile_ok = gs->ok && !(gs->version == 300 && g->version < 2);
     free(s->log); s->log = strdup(gs->log ? gs->log : "");
+    if (gs->version == 300 && g->version < 2) { free(s->log); s->log = strdup("GLSL ES 3.00 requires a WebGL 2 context"); }
     glsl_free(gs);
 }
 void sgl_delete_shader(SGL *g, int id)
@@ -416,7 +448,10 @@ static int gl_type_of(GType t)
 {
     if (t.kind == GK_SAMPLER2D) return GL_SAMPLER_2D;
     if (t.kind == GK_SAMPLERCUBE) return GL_SAMPLER_CUBE;
-    if (t.mat) return t.mat == 2 ? GL_FLOAT_MAT2 : t.mat == 3 ? GL_FLOAT_MAT3 : GL_FLOAT_MAT4;
+    if (t.kind == GK_SAMPLER3D) return 0x8B5F;
+    if (t.kind == GK_SAMPLERARRAY) return 0x8DC1;
+    if(t.mat){if(t.mat==t.vec)return t.mat==2?GL_FLOAT_MAT2:t.mat==3?GL_FLOAT_MAT3:GL_FLOAT_MAT4;
+        return t.mat==2?(t.vec==3?0x8B65:0x8B66):t.mat==3?(t.vec==2?0x8B67:0x8B68):(t.vec==2?0x8B69:0x8B6A); }
     static const int f[] = { GL_FLOAT, GL_FLOAT_VEC2, GL_FLOAT_VEC3, GL_FLOAT_VEC4 };
     static const int i[] = { GL_INT, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4 };
     static const int b[] = { GL_BOOL, GL_BOOL_VEC2, GL_BOOL_VEC3, GL_BOOL_VEC4 };
@@ -435,6 +470,7 @@ void sgl_link_program(SGL *g, int prog)
 {
     SGLProgram *p = sgl_obj(&g->programs, prog);
     if (!p) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if(sgl_feedback(g)->active&&sgl_feedback(g)->program==prog){sgl_set_error(g,GL_INVALID_OPERATION);return;}
     free_prog_link(p);
     free(p->log); p->log = strdup("");
     p->linked = 1; p->link_ok = 0;
@@ -451,6 +487,8 @@ void sgl_link_program(SGL *g, int prog)
     p->f = glsl_compile(fs->src, 1);
     if (!p->v->ok || !p->f->ok) { plog(p, "shader compile failed"); plog(p, p->v->log); plog(p, p->f->log); free_prog_link(p); return; }
     GShader *V = p->v, *F = p->f;
+    if (V->version == 300 && g->version < 2) { plog(p, "GLSL ES 3.00 requires a WebGL 2 context"); free_prog_link(p); return; }
+    if (V->version != F->version) { plog(p, "shader versions must match"); free_prog_link(p); return; }
     /* varyings */
     int nv = 0, vvs[MAXV], vfs[MAXV];
     for (int i = 0; i < F->nvars; i++) {
@@ -480,6 +518,7 @@ void sgl_link_program(SGL *g, int prog)
             int cols = a->type.mat ? a->type.mat : 1;
             int bound = -1;
             for (int l = 0; l < SGL_MAX_ATTRIBS; l++) if (p->bind_names[l] && !strcmp(p->bind_names[l], a->name)) bound = l;
+            if (a->location >= 0) bound = a->location;
             if (pass == 0 && bound < 0) continue;
             if (pass == 1 && bound >= 0) continue;
             int loc = bound;
@@ -490,7 +529,11 @@ void sgl_link_program(SGL *g, int prog)
                 }
                 if (loc + cols > SGL_MAX_ATTRIBS) { plog(p, "too many attributes"); free_prog_link(p); return; }
             }
-            for (int c = 0; c < cols; c++) used |= 1 << (loc + c);
+            if (loc + cols > SGL_MAX_ATTRIBS) { plog(p, "attribute location out of range"); free_prog_link(p); return; }
+            for (int c = 0; c < cols; c++) {
+                if (used & (1 << (loc + c))) { plog(p, "overlapping attribute locations"); free_prog_link(p); return; }
+                used |= 1 << (loc + c);
+            }
             SGLAttrib *at = &p->attrs[p->nattrs++];
             snprintf(at->name, sizeof at->name, "%s", a->name);
             at->type = a->type; at->vs_off = a->off; at->loc = loc; at->gltype = gl_type_of(a->type);
@@ -510,12 +553,28 @@ void sgl_link_program(SGL *g, int prog)
                 U->type = u->type; U->vs_off = U->fs_off = -1;
                 GType e = u->type; e.arr = 0;
                 U->esize = glsl_type_size(e); U->count = u->type.arr ? u->type.arr : 1;
-                U->gltype = gl_type_of(u->type);
+                U->gltype = gl_type_of(u->type);U->block=-1;
+                if(u->block[0]){
+                    int b;for(b=0;b<p->nblocks;b++)if(!strcmp(p->blocks[b].name,u->block))break;
+                    if(b==p->nblocks){if(b>=24){plog(p,"too many uniform blocks");free_prog_link(p);return;}p->nblocks++;snprintf(p->blocks[b].name,sizeof p->blocks[b].name,"%s",u->block);p->blocks[b].size=u->block_size;}
+                    U->block=b;U->byte_offset=u->byte_offset;U->array_stride=u->array_stride;U->matrix_stride=u->matrix_stride;
+                }
             } else if (glsl_type_size(U->type) != glsl_type_size(u->type)) {
                 plog(p, "uniform type mismatch between shaders"); free_prog_link(p); return;
             }
+            if(U->block>=0){SGLUniformBlock*b=&p->blocks[U->block];if(b->size!=u->block_size||U->byte_offset!=u->byte_offset||U->array_stride!=u->array_stride||U->matrix_stride!=u->matrix_stride){plog(p,"uniform block layout mismatch");free_prog_link(p);return;}if(s)b->fs=1;else b->vs=1;}
+            else if(u->block[0]){plog(p,"uniform block mismatch");free_prog_link(p);return;}
             if (s) U->fs_off = u->off; else U->vs_off = u->off;
         }
+    }
+    p->feedback_count=p->feedback_pending_count;p->feedback_mode=p->feedback_pending_mode;
+    p->feedback_size=0;
+    for(int i=0;i<p->feedback_count;i++){
+        GVar*var=NULL;for(int j=0;j<V->nvars;j++)if((V->vars[j].storage==GS_VARYING||V->vars[j].storage==GS_BUILTIN)&&!strcmp(V->vars[j].name,p->feedback_names[i]))var=&V->vars[j];
+        if(!var){plog(p,"transform feedback output not found");free_prog_link(p);return;}
+        for(int j=0;j<i;j++)if(!strcmp(p->feedback_names[j],p->feedback_names[i])){plog(p,"duplicate transform feedback output");free_prog_link(p);return;}
+        int size=glsl_type_size(var->type);if(size<=0){plog(p,"empty transform feedback output");free_prog_link(p);return;}if((p->feedback_mode==0x8C8D&&(i>=4||size>4))||p->feedback_size+size>64){plog(p,"transform feedback limits exceeded");free_prog_link(p);return;}
+        SGLFeedbackVarying*f=&p->feedback[i];snprintf(f->name,sizeof f->name,"%s",var->name);f->off=var->off;f->size=size;f->type=gl_type_of(var->type);f->count=var->type.arr?var->type.arr:1;p->feedback_size+=size;
     }
     p->vmem = malloc(sizeof(float) * V->memsize); memcpy(p->vmem, V->init, sizeof(float) * V->memsize);
     p->fmem = malloc(sizeof(float) * F->memsize); memcpy(p->fmem, F->init, sizeof(float) * F->memsize);
@@ -534,6 +593,7 @@ void sgl_delete_program(SGL *g, int prog)
     if (g->program == prog) { p->deleted = 1; return; }
     free_prog_link(p); free(p->log);
     for (int k = 0; k < SGL_MAX_ATTRIBS; k++) free(p->bind_names[k]);
+    for(int k=0;k<64;k++)free(p->feedback_names[k]);
     free(p); obj_clear(&g->programs, prog);
 }
 int sgl_get_attrib_location(SGL *g, int prog, const char *name)
@@ -552,12 +612,12 @@ int sgl_get_uniform_location(SGL *g, int prog, const char *name, int *elem)
     int idx = 0;
     char *br = strrchr(base, '[');
     if (br && base[strlen(base) - 1] == ']' && !strchr(br, '.')) { idx = atoi(br + 1); *br = 0; }
-    for (int i = 0; i < p->nunis; i++) if (!strcmp(p->unis[i].name, base)) {
+    for (int i = 0; i < p->nunis; i++) if (p->unis[i].block<0 && !strcmp(p->unis[i].name, base)) {
         if (idx >= p->unis[i].count) return -1;
         *elem = idx; return i;
     }
     if (br) {   /* maybe exact name like s[0].f */
-        for (int i = 0; i < p->nunis; i++) if (!strcmp(p->unis[i].name, name)) return i;
+        for (int i = 0; i < p->nunis; i++) if (p->unis[i].block<0 && !strcmp(p->unis[i].name, name)) return i;
     }
     return -1;
 }
@@ -613,6 +673,7 @@ static int *cap_ptr(SGL *g, int cap)
     case GL_DEPTH_TEST: return &g->depth_test;
     case GL_SCISSOR_TEST: return &g->scissor_test;
     case GL_STENCIL_TEST: return &g->stencil_test;
+    case 0x8C89:return &g->rasterizer_discard;
     case GL_DITHER: return &g->dither;
     case GL_POLYGON_OFFSET_FILL: return &g->poly_offset;
     case 0x809E: case 0x80A0: { static int dummy; return &dummy; }
@@ -655,13 +716,14 @@ void sgl_clear(SGL *g, int mask)
     int x0, y0, x1, y1;
     bounds(g, &rt, &x0, &y0, &x1, &y1);
     if (x1 <= x0 || y1 <= y0) return;
-    if ((mask & GL_COLOR_BUFFER_BIT) && rt.color) {
+    for(int attachment=0;attachment<SGL_MAX_DRAW_BUFFERS;attachment++)
+    if ((mask & GL_COLOR_BUFFER_BIT) && rt.colors[attachment]) {
         uint32_t c = pack(cl8f(g->clear_color[0]), cl8f(g->clear_color[1]), cl8f(g->clear_color[2]),
                           cl8f(g->has_alpha || !rt.isdef ? g->clear_color[3] : 1.0f));
         uint32_t keep = 0;
         for (int i = 0; i < 4; i++) if (!g->color_mask[i]) keep |= 0xFFu << (8 * i);
         for (int y = y0; y < y1; y++) {
-            uint32_t *row = rt.color + (size_t)y * rt.w;
+            uint32_t *row = rt.colors[attachment] + (size_t)y * rt.w;
             if (!keep) for (int x = x0; x < x1; x++) row[x] = c;
             else for (int x = x0; x < x1; x++) row[x] = (row[x] & keep) | (c & ~keep);
         }
@@ -672,9 +734,11 @@ void sgl_clear(SGL *g, int mask)
     }
 }
 
+int sgl_readable(SGL*g){int draw=g->framebuffer;g->framebuffer=g->read_framebuffer;RT rt;get_rt(g,&rt);g->framebuffer=draw;if(!rt.read_color){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}return 1;}
 void sgl_read_pixels(SGL *g, int x, int y, int w, int h, uint8_t *out)
 {
-    RT rt; get_rt(g, &rt);
+    int draw=g->framebuffer;if(g->version==2)g->framebuffer=g->read_framebuffer;
+    RT rt; get_rt(g, &rt);g->framebuffer=draw;
     int stride = w * 4;
     if (g->pack_align > 1) stride = (stride + g->pack_align - 1) / g->pack_align * g->pack_align;
     for (int j = 0; j < h; j++) {
@@ -682,7 +746,7 @@ void sgl_read_pixels(SGL *g, int x, int y, int w, int h, uint8_t *out)
         for (int i = 0; i < w; i++) {
             int px = (int)((x + i + 0.5f) * rt.sx), py = (int)((y + j + 0.5f) * rt.sy);
             uint32_t c = 0;
-            if (rt.color && px >= 0 && py >= 0 && px < rt.w && py < rt.h) c = rt.color[(size_t)py * rt.w + px];
+            if (rt.read_color && px >= 0 && py >= 0 && px < rt.w && py < rt.h) c = rt.read_color[(size_t)py * rt.w + px];
             if (rt.isdef && !g->has_alpha) c |= 0xFF000000u;
             memcpy(o + i * 4, &c, 4);
         }
@@ -690,31 +754,39 @@ void sgl_read_pixels(SGL *g, int x, int y, int w, int h, uint8_t *out)
 }
 
 /* ---------------- framebuffers ---------------- */
-int sgl_create_framebuffer(SGL *g) { return sgl_create_obj(g, &g->framebuffers, calloc(1, sizeof(SGLFramebuffer))); }
+int sgl_create_framebuffer(SGL *g) { SGLFramebuffer*f=calloc(1,sizeof*f);if(!f)return 0;f->read_buffer=f->draw_buffers[0]=GL_COLOR_ATTACHMENT0;return sgl_create_obj(g,&g->framebuffers,f); }
 void sgl_delete_framebuffer(SGL *g, int id)
 {
     void *f = sgl_obj(&g->framebuffers, id);
     if (!f) return;
     free(f); obj_clear(&g->framebuffers, id);
     if (g->framebuffer == id) g->framebuffer = 0;
+    if (g->read_framebuffer == id) g->read_framebuffer = 0;
 }
-void sgl_bind_framebuffer(SGL *g, int id) { g->framebuffer = id; }
-void sgl_framebuffer_texture(SGL *g, int attach, int textarget, int tex)
+void sgl_bind_framebuffer(SGL *g, int id) { g->framebuffer = g->read_framebuffer = id; }
+void sgl_framebuffer_texture(SGL *g,int attach,int textarget,int tex)
 {
-    SGLFramebuffer *f = sgl_obj(&g->framebuffers, g->framebuffer);
-    if (!f) { sgl_set_error(g, GL_INVALID_OPERATION); return; }
-    if (attach == GL_COLOR_ATTACHMENT0) {
-        f->color_tex = tex; f->color_rb = 0;
-        f->color_tex_face = textarget == GL_TEXTURE_2D ? 0 : textarget;
-    }
+    SGLFramebuffer*f=sgl_obj(&g->framebuffers,g->framebuffer);int index=attach-GL_COLOR_ATTACHMENT0;
+    if(!f){sgl_set_error(g,GL_INVALID_OPERATION);return;}
+    if(index<0||index>=SGL_MAX_DRAW_BUFFERS){sgl_set_error(g,GL_INVALID_ENUM);return;}
+    f->color[index]=(SGLAttachment){.tex=tex,.target=textarget};
 }
-void sgl_framebuffer_renderbuffer(SGL *g, int attach, int rb)
+void sgl_framebuffer_layer(SGL*g,int attach,int tex,int level,int layer)
 {
-    SGLFramebuffer *f = sgl_obj(&g->framebuffers, g->framebuffer);
-    if (!f) { sgl_set_error(g, GL_INVALID_OPERATION); return; }
-    if (attach == GL_COLOR_ATTACHMENT0) { f->color_rb = rb; f->color_tex = 0; }
-    else if (attach == GL_DEPTH_ATTACHMENT || attach == GL_DEPTH_STENCIL_ATTACHMENT) f->depth_rb = rb;
-    else if (attach == GL_STENCIL_ATTACHMENT) f->stencil_rb = rb;
+    SGLTexture*t=sgl_obj(&g->textures,tex);
+    if(level<0||level>=SGL_MAX_LEVELS||layer<0){sgl_set_error(g,GL_INVALID_VALUE);return;}
+    if(tex&&(!t||(t->target!=GL_TEXTURE_3D&&t->target!=GL_TEXTURE_2D_ARRAY))){sgl_set_error(g,GL_INVALID_OPERATION);return;}
+    sgl_framebuffer_texture(g,attach,t?t->target:GL_TEXTURE_2D,tex);
+    SGLFramebuffer*f=sgl_obj(&g->framebuffers,g->framebuffer);int index=attach-GL_COLOR_ATTACHMENT0;
+    if(f&&index>=0&&index<SGL_MAX_DRAW_BUFFERS){f->color[index].level=level;f->color[index].layer=layer;}
+}
+void sgl_framebuffer_renderbuffer(SGL*g,int attach,int rb)
+{
+    SGLFramebuffer*f=sgl_obj(&g->framebuffers,g->framebuffer);if(!f){sgl_set_error(g,GL_INVALID_OPERATION);return;}
+    int index=attach-GL_COLOR_ATTACHMENT0;
+    if(index>=0&&index<SGL_MAX_DRAW_BUFFERS)f->color[index]=(SGLAttachment){.rb=rb};
+    else if(attach==GL_DEPTH_ATTACHMENT||attach==GL_DEPTH_STENCIL_ATTACHMENT)f->depth_rb=rb;
+    else if(attach==GL_STENCIL_ATTACHMENT)f->stencil_rb=rb;else sgl_set_error(g,GL_INVALID_ENUM);
 }
 int sgl_check_framebuffer(SGL *g)
 {
@@ -755,6 +827,7 @@ typedef struct AttrFetch {
     int ncomp;         /* components of the shader attribute column */
     const float *generic;
     int enabled;
+    unsigned divisor;
 } AttrFetch;
 
 typedef struct DC {
@@ -775,16 +848,37 @@ typedef struct DC {
 
 static void sampler_cb(void *user, int unit, int cube, const float *c, float bias, float *out);
 
+static int load_uniform_blocks(SGL*g,SGLProgram*p)
+{
+    for(int k=0;k<p->nblocks;k++){
+        SGLUniformBlock*block=&p->blocks[k];SGLBufferRange*range=&g->uniform_bindings[block->binding];SGLBuffer*b=sgl_obj(&g->buffers,range->buffer);
+        int size=range->size?range->size:b?b->size:0;
+        if(!b||range->offset>b->size||block->size>size||block->size>b->size-range->offset){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}
+        for(int i=0;i<p->nunis;i++){
+            SGLUniform*u=&p->unis[i];if(u->block!=k)continue;
+            for(int e=0;e<u->count;e++)for(int c=0;c<u->esize;c++){
+                int byte=range->offset+u->byte_offset+e*u->array_stride+(u->type.mat?(c/u->type.vec)*u->matrix_stride+(c%u->type.vec)*4:c*4);
+                if(byte<0||byte>b->size-4){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}
+                float value;if(u->type.kind==GK_INT||u->type.kind==GK_BOOL){int32_t v;memcpy(&v,b->data+byte,4);value=(float)v;}else memcpy(&value,b->data+byte,4);
+                if(u->vs_off>=0)p->vmem[u->vs_off+e*u->esize+c]=value;if(u->fs_off>=0)p->fmem[u->fs_off+e*u->esize+c]=value;
+            }
+        }
+    }return 1;
+}
+
 static int prep_draw(SGL *g, DC *dc)
 {
     memset(dc, 0, sizeof *dc);
     dc->g = g;
     SGLProgram *p = sgl_obj(&g->programs, g->program);
     if (!p || !p->link_ok) { sgl_set_error(g, GL_INVALID_OPERATION); return 0; }
+    if(!load_uniform_blocks(g,p))return 0;
     dc->p = p; dc->vs = p->v; dc->fs = p->f; dc->vmem = p->vmem; dc->fmem = p->fmem;
     get_rt(g, &dc->rt);
-    if (!dc->rt.color && !dc->rt.depth) return 0;
-    if (dc->rt.w <= 0 || dc->rt.h <= 0) return 0;
+    SGLTransformFeedback*feedback=sgl_feedback(g);
+    if(feedback->active&&!feedback->paused&&feedback->program!=g->program){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}
+    if (!dc->rt.color && !dc->rt.depth && !g->rasterizer_discard) return 0;
+    if ((dc->rt.w <= 0 || dc->rt.h <= 0) && !g->rasterizer_discard) return 0;
     dc->nv = p->nvary; dc->vstride = 4 + p->nvary; dc->vfs = p->vary_fs;
     for (int i = 0; i < p->nattrs; i++) {
         SGLAttrib *a = &p->attrs[i];
@@ -797,6 +891,7 @@ static int prep_draw(SGL *g, DC *dc)
             f->ncomp = ncomp;
             f->generic = s->generic;
             f->enabled = s->enabled;
+            f->divisor = s->divisor;
             if (s->enabled) {
                 SGLBuffer *b = sgl_obj(&g->buffers, s->buffer);
                 if (!b) { sgl_set_error(g, GL_INVALID_OPERATION); return 0; }
@@ -832,7 +927,7 @@ static int prep_draw(SGL *g, DC *dc)
     for (int i = 0; i < 4; i++) if (!g->color_mask[i]) dc->keepmask |= 0xFFu << (8 * i);
     if (rt->isdef && !g->has_alpha) dc->keepmask &= 0x00FFFFFFu;
     dc->discard = dc->fs->has_discard;
-    return dc->cx1 > dc->cx0 && dc->cy1 > dc->cy0;
+    return g->rasterizer_discard || (feedback->active&&!feedback->paused) || (dc->cx1 > dc->cx0 && dc->cy1 > dc->cy0);
 }
 
 static inline float fetch_comp(const AttrFetch *f, const uint8_t *p, int j)
@@ -855,11 +950,14 @@ static inline float fetch_comp(const AttrFetch *f, const uint8_t *p, int j)
 static void run_vs(DC *dc, int idx, float *out)
 {
     float *m = dc->vmem;
+    if (dc->vs->off_vertexid >= 0) m[dc->vs->off_vertexid] = (float)idx;
+    if (dc->vs->off_instanceid >= 0) m[dc->vs->off_instanceid] = (float)dc->g->instance;
     for (int i = 0; i < dc->nat; i++) {
         AttrFetch *f = &dc->at[i];
         float *d = m + f->vs_off;
         if (!f->enabled) { for (int j = 0; j < f->ncomp; j++) d[j] = f->generic[j]; continue; }
-        long pos = (long)f->offset + (long)idx * f->stride;
+        int index = f->divisor ? (unsigned)dc->g->instance / f->divisor : idx;
+        long long pos = (long long)f->offset + (long long)index * f->stride;
         int need = (f->norm >> 4) * f->size;
         if (idx < 0 || pos < 0 || pos + need > f->bufsize) { for (int j = 0; j < f->ncomp; j++) d[j] = j == 3; continue; }
         const uint8_t *p = f->data + pos;
@@ -916,27 +1014,49 @@ static void sample_img(const uint32_t *px, int w, int h, int ws, int wt, int lin
     }
 }
 
-static void sampler_cb(void *user, int unit, int cube, const float *c, float bias, float *out)
+static void sampler_cb(void *user, int unit, int mode, const float *c, float bias, float *out)
 {
-    DC *dc = user;
-    SGL *g = dc->g;
-    (void)bias;
-    if (unit < 0 || unit >= SGL_MAX_UNITS) { out[0] = out[1] = out[2] = 0; out[3] = 1; return; }
-    SGLTexture *t = sgl_obj(&g->textures, cube ? g->texcube[unit] : g->tex2d[unit]);
-    if (!t) { out[0] = out[1] = out[2] = 0; out[3] = 1; return; }
-    int linear = (t->magf == GL_LINEAR);   /* use mag filter (no mip chain) */
-    if (t->minf == GL_NEAREST || t->minf == GL_NEAREST_MIPMAP_NEAREST || t->minf == GL_NEAREST_MIPMAP_LINEAR) {
-        if (t->magf == GL_NEAREST) linear = 0;
+    DC *dc=user; SGL *g=dc->g;
+    int target=mode&3;
+    out[0]=out[1]=out[2]=0;out[3]=1;
+    if(unit<0||unit>=SGL_MAX_UNITS)return;
+    int id=target==1?g->texcube[unit]:target==2?g->tex3d[unit]:target==3?g->texarray[unit]:g->tex2d[unit];
+    SGLTexture *t=sgl_obj(&g->textures,id);if(!t)return;
+    SGLSampler *sampler=sgl_obj(&g->samplers,g->sampler_binding[unit]);
+    int ws=sampler?sampler->wraps:t->wraps,wt=sampler?sampler->wrapt:t->wrapt,wr=sampler?sampler->wrapr:t->wrapr;
+    int mag=sampler?sampler->magf:t->magf;float minlod=sampler?sampler->min_lod:t->min_lod,maxlod=sampler?sampler->max_lod:t->max_lod;
+    int level=t->base_level;
+    if(mode&16 || mode&32) level=(int)bias;
+    else if(mode&64) {float lod=bias<minlod?minlod:bias>maxlod?maxlod:bias;level+=(int)floorf(lod+.5f);}
+    if(level<0||level>=SGL_MAX_LEVELS)return;
+    if(level>t->max_level)level=t->max_level;
+    int w,h,d;level_dims(t,level,&w,&h,&d);
+    if(mode&16){out[0]=w;out[1]=h;out[2]=d;out[3]=0;return;}
+    if(w<1||h<1||d<1)return;
+    int linear=mag==GL_LINEAR;
+    uint32_t *px=*level_ptr(t,target==1?GL_TEXTURE_CUBE_MAP_POSITIVE_X:t->target,level);
+    if(mode&32){
+        int x=(int)c[0],y=(int)c[1],z=target>=2?(int)c[2]:0;
+        if(!px||x<0||x>=w||y<0||y>=h||z<0||z>=d)return;
+        uint32_t p=px[((size_t)z*h+y)*w+x];for(int i=0;i<4;i++)out[i]=((p>>(8*i))&255)/255.f;return;
     }
-    if (!cube) { sample_img(t->px, t->w, t->h, t->wraps, t->wrapt, linear, c[0], c[1], out); return; }
-    float rx = c[0], ry = c[1], rz = c[2];
-    float ax = fabsf(rx), ay = fabsf(ry), az = fabsf(rz), sc, tc, ma; int face;
-    if (ax >= ay && ax >= az) { ma = ax; if (rx > 0) { face = 0; sc = -rz; tc = -ry; } else { face = 1; sc = rz; tc = -ry; } }
-    else if (ay >= az) { ma = ay; if (ry > 0) { face = 2; sc = rx; tc = rz; } else { face = 3; sc = rx; tc = -rz; } }
-    else { ma = az; if (rz > 0) { face = 4; sc = rx; tc = -ry; } else { face = 5; sc = -rx; tc = -ry; } }
-    if (ma == 0) ma = 1;
-    float s = (sc / ma + 1) * 0.5f, tt = (tc / ma + 1) * 0.5f;
-    sample_img(t->face[face], t->fw, t->fh, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, linear, s, tt, out);
+    if(target==0){sample_img(px,w,h,ws,wt,linear,c[0],c[1],out);return;}
+    if(target>=2){
+        float zz=target==3?floorf(c[2]+.5f):c[2]*d-.5f;
+        int z0=(int)floorf(zz);float f=zz-z0;
+        int a=target==3?(z0<0?0:z0>=d?d-1:z0):wrap_i(z0,d,wr);
+        int b=wrap_i(z0+1,d,wr);
+        if(!px)return;
+        if(!linear||target==3){if(target==2)a=wrap_i((int)floorf(c[2]*d),d,wr);sample_img(px+(size_t)a*w*h,w,h,ws,wt,linear,c[0],c[1],out);return;}
+        float ca[4],cb[4];sample_img(px+(size_t)a*w*h,w,h,ws,wt,1,c[0],c[1],ca);sample_img(px+(size_t)b*w*h,w,h,ws,wt,1,c[0],c[1],cb);
+        for(int i=0;i<4;i++)out[i]=ca[i]+(cb[i]-ca[i])*f;return;
+    }
+    float rx=c[0],ry=c[1],rz=c[2],ax=fabsf(rx),ay=fabsf(ry),az=fabsf(rz),sc,tc,ma;int face;
+    if(ax>=ay&&ax>=az){ma=ax;if(rx>0){face=0;sc=-rz;tc=-ry;}else{face=1;sc=rz;tc=-ry;}}
+    else if(ay>=az){ma=ay;if(ry>0){face=2;sc=rx;tc=rz;}else{face=3;sc=rx;tc=-rz;}}
+    else{ma=az;if(rz>0){face=4;sc=rx;tc=-ry;}else{face=5;sc=-rx;tc=-ry;}}
+    if(ma==0)ma=1;
+    sample_img(*level_ptr(t,GL_TEXTURE_CUBE_MAP_POSITIVE_X+face,level),w,h,GL_CLAMP_TO_EDGE,GL_CLAMP_TO_EDGE,linear,(sc/ma+1)*.5f,(tc/ma+1)*.5f,out);
 }
 
 /* ---------------- fragment output ---------------- */
@@ -1023,7 +1143,8 @@ static inline void shade_pixel_t(DC *dc, int x, int y, float z, float invw, int 
     int r = glsl_run(dc->fs, m, sampler_cb, dc);
     if (r) return;
     if (dc->depth_write) rt->depth[pi] = z;
-    if (rt->color) write_frag(dc, rt->color + pi, m + dc->o_color);
+    for(int i=0;i<SGL_MAX_DRAW_BUFFERS;i++)
+        if(rt->colors[i]&&dc->fs->off_fragcolors[i]>=0)write_frag(dc,rt->colors[i]+pi,m+dc->fs->off_fragcolors[i]);
     dc->g->stat_pixels++;
 }
 #define shade_pixel(dc, x, y, z, w) shade_pixel_t(dc, x, y, z, w, 0)
@@ -1285,9 +1406,47 @@ static float *vert(DC *dc, float *cache, uint8_t *done, int base, int idx)
     return o;
 }
 
+SGLTransformFeedback *sgl_feedback(SGL*g){return g->feedback_binding?sgl_obj(&g->feedbacks,g->feedback_binding):&g->default_feedback;}
+static int feedback_capture(DC*dc,int mode,int count,const uint32_t*ids,int first)
+{
+    SGL*g=dc->g;SGLTransformFeedback*f=sgl_feedback(g);SGLProgram*p=dc->p;
+    if(!f->active||f->paused)return 1;
+    int primitive=mode==GL_POINTS?GL_POINTS:mode<=GL_LINE_STRIP?GL_LINES:GL_TRIANGLES;
+    if(primitive!=f->mode){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}
+    size_t primitives=mode==GL_POINTS?count:mode==GL_LINES?count/2:mode==GL_LINE_STRIP?(count>1?count-1:0):mode==GL_LINE_LOOP?(count>1?count:0):mode==GL_TRIANGLES?count/3:count>2?count-2:0;
+    int vertices=primitive==GL_POINTS?1:primitive==GL_LINES?2:3;
+    int bindings=p->feedback_mode==0x8C8D?p->feedback_count:1;
+    for(int i=0;i<bindings;i++){
+        SGLBufferRange*r=&f->ranges[i];SGLBuffer*b=sgl_obj(&g->buffers,r->buffer);size_t stride=4u*(bindings==1&&p->feedback_mode!=0x8C8D?p->feedback_size:p->feedback[i].size);
+        size_t available=b?(r->size?r->size:b->size):0;
+        if(!b||r->offset>b->size||available>(size_t)b->size-r->offset||f->cursor[i]>available||primitives>(available-f->cursor[i])/(stride*vertices)){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}
+        for(int j=0;j<SGL_MAX_ATTRIBS;j++)if(g->attr[j].enabled&&g->attr[j].buffer==r->buffer){sgl_set_error(g,GL_INVALID_OPERATION);return 0;}
+    }
+    for(size_t k=0;k<primitives;k++){
+        int sequence[3];
+        if(mode==GL_POINTS)sequence[0]=k;
+        else if(mode==GL_LINES){sequence[0]=k*2;sequence[1]=k*2+1;}
+        else if(mode==GL_LINE_LOOP||mode==GL_LINE_STRIP){sequence[0]=k;sequence[1]=(k+1)%count;}
+        else if(mode==GL_TRIANGLES){sequence[0]=k*3;sequence[1]=k*3+1;sequence[2]=k*3+2;}
+        else if(mode==GL_TRIANGLE_FAN){sequence[0]=0;sequence[1]=k+1;sequence[2]=k+2;}
+        else{sequence[0]=k+(k&1);sequence[1]=k+1-(k&1);sequence[2]=k+2;}
+        for(int vertex=0;vertex<vertices;vertex++){
+            int index=ids?(int)ids[sequence[vertex]]:first+sequence[vertex];float unused[4+MAXV];run_vs(dc,index,unused);
+            for(int i=0;i<p->feedback_count;i++){
+                int binding=p->feedback_mode==0x8C8D?i:0;SGLBufferRange*r=&f->ranges[binding];SGLBuffer*b=sgl_obj(&g->buffers,r->buffer);SGLFeedbackVarying*v=&p->feedback[i];
+                uint8_t*dest=b->data+r->offset+f->cursor[binding];
+                if(v->type==GL_INT||v->type==GL_INT_VEC2||v->type==GL_INT_VEC3||v->type==GL_INT_VEC4){for(int c=0;c<v->size;c++){int32_t value=(int32_t)dc->vmem[v->off+c];memcpy(dest+c*4,&value,4);}}
+                else memcpy(dest,dc->vmem+v->off,v->size*4);
+                f->cursor[binding]+=v->size*4;
+            }
+        }g->feedback_primitives++;
+    }return 1;
+}
+
 static void assemble(DC *dc, int mode, int count, const uint32_t *ids, int first, int base, int range)
 {
     SGL *g = dc->g;
+    if(!feedback_capture(dc,mode,count,ids,first)||g->rasterizer_discard)return;
     size_t need = (size_t)range * dc->vstride;
     if (need > (size_t)g->vcache_cap) { free(g->vcache); g->vcache = malloc(need * sizeof(float)); g->vcache_cap = need; }
     if (range > g->vdone_cap) { free(g->vdone); g->vdone = malloc(range); g->vdone_cap = range; }
@@ -1336,7 +1495,8 @@ static void assemble(DC *dc, int mode, int count, const uint32_t *ids, int first
 
 void sgl_draw_arrays(SGL *g, int mode, int first, int count)
 {
-    if (first < 0 || count < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if(mode<GL_POINTS||mode>GL_TRIANGLE_FAN){sgl_set_error(g,GL_INVALID_ENUM);return;}
+    if (first < 0 || count < 0 || first > 0x7fffffff - count) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     if (!count) return;
     DC dc;
     if (!prep_draw(g, &dc)) return;
@@ -1345,6 +1505,8 @@ void sgl_draw_arrays(SGL *g, int mode, int first, int count)
 
 void sgl_draw_elements(SGL *g, int mode, int count, int type, int offset)
 {
+    if(mode<GL_POINTS||mode>GL_TRIANGLE_FAN){sgl_set_error(g,GL_INVALID_ENUM);return;}
+    if(sgl_feedback(g)->active&&!sgl_feedback(g)->paused){sgl_set_error(g,GL_INVALID_OPERATION);return;}
     if (count < 0 || offset < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
     SGLBuffer *eb = sgl_obj(&g->buffers, g->element_buffer);
     if (!eb) { sgl_set_error(g, GL_INVALID_OPERATION); return; }
@@ -1361,10 +1523,68 @@ void sgl_draw_elements(SGL *g, int mode, int count, int type, int offset)
     for (int i = 0; i < count; i++) {
         uint32_t v = isz == 1 ? p[i] : isz == 2 ? (uint32_t)(p[2 * i] | (p[2 * i + 1] << 8)) :
                      (uint32_t)(p[4 * i] | (p[4 * i + 1] << 8) | (p[4 * i + 2] << 16) | ((uint32_t)p[4 * i + 3] << 24));
+        if(g->version==2&&v==(isz==1?255u:isz==2?65535u:0xFFFFFFFFu)){ids[i]=0xFFFFFFFFu;continue;}
         ids[i] = v;
         if (v < mn) mn = v; if (v > mx) mx = v;
     }
-    if (mx - mn > 1000000) { free(ids); sgl_set_error(g, GL_INVALID_OPERATION); return; }
-    assemble(&dc, mode, count, ids, 0, (int)mn, (int)(mx - mn + 1));
+    if(mn==0xFFFFFFFFu){free(ids);return;}
+    if (mx >= 0x7fffffffu || mx - mn > 1000000) { free(ids); sgl_set_error(g, GL_INVALID_OPERATION); return; }
+    int start=0;
+    for(int i=0;i<=count;i++)if(i==count||ids[i]==0xFFFFFFFFu){if(i>start)assemble(&dc,mode,i-start,ids+start,0,(int)mn,(int)(mx-mn+1));start=i+1;}
     free(ids);
+}
+
+void sgl_draw_arrays_instanced(SGL *g, int mode, int first, int count, int instances)
+{
+    if (instances < 0 || first < 0 || count < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (mode < GL_POINTS || mode > GL_TRIANGLE_FAN) { sgl_set_error(g, GL_INVALID_ENUM); return; }
+    for (int i = 0; i < instances; i++) { g->instance = i; sgl_draw_arrays(g, mode, first, count); }
+    g->instance = 0;
+}
+void sgl_draw_elements_instanced(SGL *g, int mode, int count, int type, int offset, int instances)
+{
+    if (instances < 0 || count < 0 || offset < 0) { sgl_set_error(g, GL_INVALID_VALUE); return; }
+    if (mode < GL_POINTS || mode > GL_TRIANGLE_FAN) { sgl_set_error(g, GL_INVALID_ENUM); return; }
+    for (int i = 0; i < instances; i++) { g->instance = i; sgl_draw_elements(g, mode, count, type, offset); }
+    g->instance = 0;
+}
+
+void sgl_clear_buffer(SGL*g,int buffer,int drawbuffer,const float *v)
+{
+    RT rt;get_rt(g,&rt);int x0,y0,x1,y1;bounds(g,&rt,&x0,&y0,&x1,&y1);
+    if(buffer==0x1800){
+        if(drawbuffer<0||drawbuffer>=SGL_MAX_DRAW_BUFFERS){sgl_set_error(g,GL_INVALID_VALUE);return;}
+        uint32_t*p=rt.colors[drawbuffer];if(!p)return;
+        uint32_t color=pack(cl8f(v[0]),cl8f(v[1]),cl8f(v[2]),cl8f(v[3])),keep=0;
+        for(int i=0;i<4;i++)if(!g->color_mask[i])keep|=255u<<(i*8);
+        for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){size_t i=(size_t)y*rt.w+x;p[i]=(p[i]&keep)|(color&~keep);}
+    }else if(buffer==0x1801){
+        if(drawbuffer){sgl_set_error(g,GL_INVALID_VALUE);return;}if(!rt.depth||!g->depth_mask)return;
+        float value=v[0]<0?0:v[0]>1?1:v[0];for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++)rt.depth[(size_t)y*rt.w+x]=value;
+    }else sgl_set_error(g,GL_INVALID_ENUM);
+}
+void sgl_blit_framebuffer(SGL*g,int sx0,int sy0,int sx1,int sy1,int dx0,int dy0,int dx1,int dy1,int mask,int filter)
+{
+    if(filter!=GL_NEAREST&&filter!=GL_LINEAR){sgl_set_error(g,GL_INVALID_ENUM);return;}
+    if(mask&~(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT)){sgl_set_error(g,GL_INVALID_VALUE);return;}
+    if((mask&GL_DEPTH_BUFFER_BIT)&&filter!=GL_NEAREST){sgl_set_error(g,GL_INVALID_OPERATION);return;}
+    if(sx0==sx1||sy0==sy1||dx0==dx1||dy0==dy1)return;
+    int draw=g->framebuffer;g->framebuffer=g->read_framebuffer;RT src;get_rt(g,&src);g->framebuffer=draw;RT dst;get_rt(g,&dst);
+    if(src.w<1||src.h<1||dst.w<1||dst.h<1){sgl_set_error(g,0x506);return;}
+    size_t count=(size_t)src.w*src.h;if(count>4u*1024u*1024u){sgl_set_error(g,0x505);return;}
+    uint32_t *color=NULL;float *depth=NULL;
+    if((mask&GL_COLOR_BUFFER_BIT)&&src.read_color){color=malloc(count*4);if(!color){sgl_set_error(g,0x505);return;}memcpy(color,src.read_color,count*4);}
+    if((mask&GL_DEPTH_BUFFER_BIT)&&src.depth){depth=malloc(count*sizeof(float));if(!depth){free(color);sgl_set_error(g,0x505);return;}memcpy(depth,src.depth,count*sizeof(float));}
+    int x0,y0,x1,y1;bounds(g,&dst,&x0,&y0,&x1,&y1);
+    double dwidth=(double)dx1-dx0,dheight=(double)dy1-dy0;
+    for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){
+        double u=((x+.5)/dst.sx-dx0)/dwidth,v=((y+.5)/dst.sy-dy0)/dheight;
+        if(u<0||u>=1||v<0||v>=1)continue;
+        double xx=(sx0+u*((double)sx1-sx0))*src.sx,yy=(sy0+v*((double)sy1-sy0))*src.sy;
+        if(xx<0||xx>=src.w||yy<0||yy>=src.h)continue;
+        size_t di=(size_t)y*dst.w+x,si=(size_t)(int)yy*src.w+(int)xx;
+        if(color){uint32_t p=color[si];if(filter==GL_LINEAR){float c[4];sample_img(color,src.w,src.h,GL_CLAMP_TO_EDGE,GL_CLAMP_TO_EDGE,1,xx/src.w,yy/src.h,c);p=pack(cl8f(c[0]),cl8f(c[1]),cl8f(c[2]),cl8f(c[3]));}for(int i=0;i<SGL_MAX_DRAW_BUFFERS;i++)if(dst.colors[i])dst.colors[i][di]=p;}
+        if(depth&&dst.depth)dst.depth[di]=depth[si];
+    }
+    free(color);free(depth);
 }

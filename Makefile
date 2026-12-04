@@ -23,7 +23,7 @@ all: nspgl.tns
 build/nspire/%.o: src/%.c $(GEN)
 	@mkdir -p $(dir $@)
 	@echo "  CC  $<"
-	@$(NCC) $(NOPT) $(DEFS) -c $< -o $@
+	@$(NCC) $(NOPT) $(DEFS) -MMD -MP -c $< -o $@
 
 build/nspgl.elf: $(NOBJ)
 	nspire-ld $(NOBJ) -o $@ -lm -Wl,--gc-sections
@@ -44,7 +44,7 @@ host: build/nspgl-host
 build/host/%.o: src/%.c $(GEN)
 	@mkdir -p $(dir $@)
 	@echo "  HOSTCC  $<"
-	@$(HCC) $(HOPT) $(DEFS) -c $< -o $@
+	@$(HCC) $(HOPT) $(DEFS) -MMD -MP -c $< -o $@
 
 build/nspgl-host: $(HOBJ)
 	$(HCC) $(HOPT) $(HOBJ) -o $@ -lm $(HLIBS)
@@ -61,3 +61,16 @@ clean:
 	rm -rf build nspgl.tns
 
 .PHONY: all host clean
+
+-include $(HOBJ:.o=.d) $(NOBJ:.o=.d)
+
+# Renderer checks plus an end-to-end page through the real JS/DOM binding.
+build/t-webgl2: test/t_webgl2.c src/gl/texture_storage.inc $(SRC_GL) src/gl/sgl.h src/gl/glsl.h src/gl/glsl_int.h
+	@mkdir -p build
+	$(HCC) $(HOPT) test/t_webgl2.c $(SRC_GL) -o $@ -lm
+
+test-webgl2: host build/t-webgl2
+	./build/t-webgl2
+	python3 test/run_webgl2.py
+
+.PHONY: test-webgl2

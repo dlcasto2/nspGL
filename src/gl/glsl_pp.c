@@ -196,7 +196,7 @@ static void expand(Compiler *C, const Tok *in, int n, TokVec *out, const char **
         }
         const char *dis2[MAX_DISABLED];
         int nd2 = ndis < MAX_DISABLED - 1 ? ndis : MAX_DISABLED - 1;
-        memcpy(dis2, disabled, nd2 * sizeof(char *));
+        if(nd2)memcpy(dis2, disabled, nd2 * sizeof(char *));
         dis2[nd2++] = m->name;
         expand(C, body.v, body.n, out, dis2, nd2, depth + 1);
         free(body.v);
@@ -295,6 +295,7 @@ int glsl_preprocess(Compiler *C, const char *src, TokVec *out)
     }
     buf[o] = 0;
 
+    C->version = 100;
     static const char *predef[] = { "GL_ES", "1", "__VERSION__", "100", "GL_FRAGMENT_PRECISION_HIGH", "1", "__LINE__", "0", NULL };
     for (int i = 0; predef[i]; i += 2) {
         struct Macro m; memset(&m, 0, sizeof m);
@@ -339,7 +340,14 @@ int glsl_preprocess(Compiler *C, const char *src, TokVec *out)
                 if (!csp) cerr(C, line, "#endif without #if");
                 csp--; active = cstack_active[csp];
             } else if (active) {
-                if (!strcmp(d, "define") && tv.n >= 2) {
+                if (!strcmp(d, "version")) {
+                    if (tv.n < 2 || (tv.v[1].num != 100 && tv.v[1].num != 300)) cerr(C, line, "unsupported GLSL version");
+                    C->version = (int)tv.v[1].num;
+                    if (C->version == 300 && (tv.n != 3 || strcmp(tv.v[2].s, "es"))) cerr(C, line, "expected #version 300 es");
+                    undef_macro(C, "__VERSION__");
+                    struct Macro m; memset(&m, 0, sizeof m); m.name = "__VERSION__";
+                    m.body = ar_alloc(&C->ar, sizeof(Tok)); m.body[0] = tv.v[1]; m.nbody = 1; add_macro(C, m);
+                } else if (!strcmp(d, "define") && tv.n >= 2) {
                     struct Macro m; memset(&m, 0, sizeof m);
                     m.name = tv.v[1].s;
                     int bi = 2;

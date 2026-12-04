@@ -1,7 +1,7 @@
 # nspGL — WebGL + HTML viewer for the TI-Nspire CX (Ndless)
 
 nspGL opens `.html` files on the calculator, runs their JavaScript, and renders
-WebGL 1.0 (and basic 2D canvas) in software. It is a single Ndless program
+WebGL 1.0, an **experimental WebGL 2 subset**, and basic 2D canvas in software. It is a single Ndless program
 (`nspgl.tns`).
 
 Tested target: **TI-Nspire CX (non-II), OS 4.5.5.79, Ndless for 4.5.5**.
@@ -14,8 +14,8 @@ It should also run on other CX OS versions that Ndless supports, and on the CX I
 |---|---|
 | `src/js/qjs/` | QuickJS (ES2023 JavaScript engine: `let/const`, arrow functions, classes, typed arrays, modules, promises) |
 | `src/js/prelude.js` | Mini browser runtime: DOM tree, events, `querySelector`, CSS cascade, timers, `requestAnimationFrame`, `fetch`/`XMLHttpRequest` for local files, `Image`, `localStorage` (in memory) |
-| `src/gl/glsl_*.c` | GLSL ES 1.00 compiler: preprocessor (`#define`, function macros, `#if`), structs, arrays, loops, user functions (inlined), all common built-ins, `texture2D`/`textureCube` |
-| `src/gl/sgl.c` | Software WebGL 1.0 state machine + rasterizer: clipping, perspective-correct varyings, depth test, blending, culling, points/lines, textures (nearest/bilinear, repeat/clamp/mirror, cube maps), framebuffers/renderbuffers, `readPixels` |
+| `src/gl/glsl_*.c` | GLSL ES 1.00 compiler with an experimental ES 3.00 subset: preprocessor (`#define`, function macros, `#if`), structs, arrays, loops, user functions (inlined), all common built-ins, `texture2D`/`textureCube` |
+| `src/gl/sgl.c` | Software WebGL 1.0 and partial WebGL 2 state machine + rasterizer: clipping, perspective-correct varyings, depth test, blending, culling, points/lines, textures (nearest/bilinear, repeat/clamp/mirror, cube maps), framebuffers/renderbuffers, `readPixels` |
 | `src/js/webgl_js.c` | Full `WebGLRenderingContext` API for JS (all WebGL 1 calls and constants) |
 | `src/js/canvas2d.c` | Small `CanvasRenderingContext2D`: rects, paths, arcs, fill/stroke, text, `drawImage`, `get/putImageData`, transforms |
 | `src/app/` | HTML parser, layout (text wrapping, headings, lists, tables, links, images, canvases, `position:absolute/fixed` overlays), browser UI |
@@ -81,11 +81,61 @@ vertex), avoid `discard`, prefer `drawElements` with shared vertices.
 
 - No network: only local files (bare module imports like `import 'three'` won't
   resolve; vendor the library and import it by relative path).
-- No WebGL2, no stencil buffer, no mipmaps (mip filters fall back to linear/nearest),
+- WebGL 2 is partial; see the compatibility table below. No stencil buffer or implicit mip selection,
   `dFdx/dFdy/fwidth` return 0, no `gl_FragDepth`, no antialiasing.
 - CSS support is basic (colors, display, fonts, text-align, margin/padding, simple
   absolute/fixed positioning). No flexbox/grid layout beyond centering.
 - No audio/video, no WebAssembly.
+
+## Experimental WebGL 2
+
+`canvas.getContext('webgl2')` now creates a distinct `WebGL2RenderingContext`.
+This is **not a conformant or complete WebGL 2 implementation**. It is intended
+for small, locally supplied pages that use the supported subset. Unmodified
+WebGL 2 engines such as modern three.js may require features it does not have.
+`gl.nspglExperimental === true` identifies this implementation. Context selection
+is permanent: a canvas already using WebGL 1 cannot also return WebGL 2 (or 2D).
+
+| Feature | Implemented path |
+|---|---|
+| Contexts and VAOs | Separate WebGL 1/2 selection, VAO state, ownership/deletion validation. |
+| Instancing | Array/indexed instancing, divisors, vertex and instance IDs. Fixed-index primitive restart splits indexed strips/fans. |
+| Buffer transfers | Copy/readback, typed-array element slices, pixel pack/unpack buffers and pixel-store row/image strides/skips. |
+| Textures | Normalized RGBA8 storage, R8/RG8/RGB8/RGBA8 immutable allocation, 2D/cube/3D/array uploads and subuploads, mip-chain generation. Per-allocation memory is bounded; oversized allocations report out-of-memory. |
+| Sampling | 2D/cube/3D/array `texture`, explicit `textureLod`, integer-coordinate `texelFetch`, `textureSize`; nearest/bilinear and 3D trilinear filtering, independent sampler objects. Implicit derivative-based mip selection and fractional mip-level blending are not implemented. |
+| Framebuffers | Four normalized color attachments, four fragment outputs, separate read/draw bindings, `readBuffer`/`drawBuffers`, mip/layer attachments, color/depth blits, per-output float clears. |
+| Uniform blocks | std140 layout for supported scalar/vector/matrix/array/struct members, named/anonymous block instances, indexed base/range binding, reflection and draw-time buffer loading. Block-instance arrays and row-major layout are not implemented. |
+| Matrices | Six non-square types and uniform upload methods, rectangular multiplication, constructors, transpose, determinant and inverse. |
+| Transform feedback | Float/int outputs, interleaved/separate capture, primitive assembly before clipping, pause/resume, instancing, range checks, rasterizer discard, primitives-written queries. Exact 32-bit integer capture is limited by the float shader interpreter. |
+| Queries and sync | Samples-passed queries; primitives-written queries; immediately signaled fences for this synchronous CPU renderer. |
+
+This is still **not full WebGL 2**. Remaining blockers include exact 32-bit signed/
+unsigned GLSL arithmetic and bit operations, integer attributes/texture/render-target
+formats, depth textures/shadow samplers, multisample rendering and resolves, a real
+stencil pipeline, derivatives/implicit LOD, complete GLSL ES 3.00 syntax and built-ins,
+complete error validation and object-lifetime semantics, and remaining WebGL 2 API
+overloads. Not every WebGL 2 minimum limit or format requirement is met.
+Do not use successful context creation as evidence that an arbitrary WebGL 2 engine
+will run. The Khronos WebGL conformance suite has **not** been passed.
+
+Unsupported methods remain absent rather than pretending to succeed. Some inherited
+WebGL 1 functions still have the limitations listed above. Shader integers use the
+existing float interpreter, so exact integer arithmetic is limited by float precision.
+Buffer sizes/offsets use signed 32-bit integers. Buffer deletion detaches references
+from saved VAOs as well as the current one; deferred lifetime of buffers in unbound
+VAOs is not implemented. The calculator startup, stack, timing and LCD paths are
+unchanged.
+
+Run `make test-webgl2` (with the host build dependencies below). It runs the native
+renderer checks and five real DOM/QuickJS integration pages, with pixel readback for
+instancing, textures/MRT/blits, UBO layout, matrices, and transform feedback. Tests
+cover invalid ranges, short uploads, oversized offsets, immutable texture redefinition,
+and deleted/cross-context objects on the new paths. `samples/webgl2.html` is a small
+standalone instancing demo. Test/sample pages can be transferred with `.tns` appended.
+
+Host tests do not establish calculator compatibility or FPS. The checked-in
+`nspgl.tns` is an older binary and does **not** contain these source changes; rebuild
+with the Ndless SDK before testing on a calculator.
 
 ## Building
 

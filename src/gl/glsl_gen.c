@@ -55,7 +55,9 @@ const char *glsl_type_name(GType t)
     else if (t.kind == GK_SAMPLER2D) b = "sampler2D";
     else if (t.kind == GK_SAMPLERCUBE) b = "samplerCube";
     else if (t.kind == GK_STRUCT) b = "struct";
-    else if (t.mat) { snprintf(buf, 32, "mat%d", t.mat); b = buf; }
+    else if (t.kind == GK_SAMPLER3D) b = "sampler3D";
+    else if (t.kind == GK_SAMPLERARRAY) b = "sampler2DArray";
+    else if (t.mat) { if(t.mat==t.vec)snprintf(buf,32,"mat%d",t.mat);else snprintf(buf,32,"mat%dx%d",t.mat,t.vec); b = buf; }
     else if (t.vec == 1) b = t.kind == GK_FLOAT ? "float" : t.kind == GK_INT ? "int" : "bool";
     else { snprintf(buf, 32, "%svec%d", t.kind == GK_FLOAT ? "" : t.kind == GK_INT ? "i" : "b", t.vec); b = buf; }
     if (t.arr) { char tmp[32]; snprintf(tmp, sizeof tmp, "%s", b); snprintf(buf, 32, "%s[%d]", tmp, t.arr); b = buf; }
@@ -151,6 +153,7 @@ static void add_var(G *g, const char *name, GType t, int off, int storage)
     memset(v, 0, sizeof *v);
     snprintf(v->name, sizeof v->name, "%s", name);
     v->type = t; v->off = off; v->storage = storage;
+    v->location = -1;
 }
 /* export a uniform, flattening structs */
 static void export_var(G *g, const char *name, GType t, int off, int storage)
@@ -166,6 +169,22 @@ static void export_var(G *g, const char *name, GType t, int off, int storage)
             export_var(g, ar_strdup(&g->C->ar, nm, -1), sd->f[f].t, off + e * sd->size + sd->f[f].off, storage);
         }
     }
+}
+
+static void export_block(G*g,const char*name,GType t,int off,const char*block,int bytes,int byteoff)
+{
+    if(t.kind!=GK_STRUCT){
+        if(t.kind>=GK_SAMPLER2D)cerr(g->C,0,"opaque types are not allowed in uniform blocks");
+        add_var(g,name,t,off,GS_UNIFORM);GVar*v=&g->vars[g->nvars-1];snprintf(v->block,sizeof v->block,"%s",block);
+        v->block_size=bytes;v->byte_offset=byteoff;v->matrix_stride=t.mat?16:0;
+        if(t.arr){GType e=t;e.arr=0;v->array_stride=(glsl_std140_size(g->C,e)+15)/16*16;}return;
+    }
+    SDef*s=&g->C->structs[t.sid];int count=t.arr?t.arr:1;GType elem=t;elem.arr=0;int stride=glsl_std140_size(g->C,elem);
+    for(int e=0;e<count;e++){int b=0;for(int i=0;i<s->nf;i++){
+        SField*f=&s->f[i];int align=glsl_std140_align(g->C,f->t);b=(b+align-1)/align*align;
+        char nm[128];if(t.arr)snprintf(nm,sizeof nm,"%s[%d].%s",name,e,f->name);else snprintf(nm,sizeof nm,"%s.%s",name,f->name);
+        export_block(g,nm,f->t,off+e*s->size+f->off,block,bytes,byteoff+e*stride+b);b+=glsl_std140_size(g->C,f->t);
+    }}
 }
 
 /* ---------- operand access ---------- */
@@ -237,23 +256,21 @@ static Opnd binop(G *g, int op, Opnd A, Opnd B, int line)
     switch (op) {
     case '+': case '-': case '*': case '/': case '%': {
         if (A.t.kind == GK_BOOL || B.t.kind == GK_BOOL) cerr(C, line, "arithmetic on bool");
-        if (op == '*' && A.t.mat && B.t.mat) {
-            if (A.t.mat != B.t.mat) cerr(C, line, "matrix size mismatch");
-            int a = rv(g, &A), b = rv(g, &B), d = tmp(g, na);
-            emit(g, OP_MATMAT, d, a, b, -1, A.t.mat, 0);
-            return mkop(A.t, d);
+        if(op=='*'&&A.t.mat&&B.t.mat){
+            if(A.t.mat!=B.t.vec)cerr(C,line,"matrix size mismatch");
+            GType type=tf(GK_FLOAT,A.t.vec);type.mat=B.t.mat;
+            int a=rv(g,&A),b=rv(g,&B),d=tmp(g,type.vec*type.mat);
+            emit(g,OP_MATMAT,d,a,b,A.t.mat,type.vec,type.mat);return mkop(type,d);
         }
-        if (op == '*' && A.t.mat && !B.t.mat && B.t.vec > 1) {
-            if (B.t.vec != A.t.mat) cerr(C, line, "matrix/vector size mismatch");
-            int a = rv(g, &A), b = rv(g, &B), d = tmp(g, B.t.vec);
-            emit(g, OP_MATVEC, d, a, b, -1, A.t.mat, 0);
-            return mkop(B.t, d);
+        if(op=='*'&&A.t.mat&&!B.t.mat&&B.t.vec>1){
+            if(B.t.vec!=A.t.mat)cerr(C,line,"matrix/vector size mismatch");
+            int a=rv(g,&A),b=rv(g,&B),d=tmp(g,A.t.vec);
+            emit(g,OP_MATVEC,d,a,b,-1,A.t.vec,A.t.mat);return mkop(tf(GK_FLOAT,A.t.vec),d);
         }
-        if (op == '*' && B.t.mat && !A.t.mat && A.t.vec > 1) {
-            if (A.t.vec != B.t.mat) cerr(C, line, "vector/matrix size mismatch");
-            int a = rv(g, &A), b = rv(g, &B), d = tmp(g, A.t.vec);
-            emit(g, OP_VECMAT, d, a, b, -1, B.t.mat, 0);
-            return mkop(A.t, d);
+        if(op=='*'&&B.t.mat&&!A.t.mat&&A.t.vec>1){
+            if(A.t.vec!=B.t.vec)cerr(C,line,"vector/matrix size mismatch");
+            int a=rv(g,&A),b=rv(g,&B),d=tmp(g,B.t.mat);
+            emit(g,OP_VECMAT,d,a,b,-1,B.t.mat,B.t.vec);return mkop(tf(GK_FLOAT,B.t.mat),d);
         }
         int fl = 0, n;
         GType rt;
@@ -354,16 +371,16 @@ static Opnd construct(G *g, GType T, Opnd *args, int nargs, int line)
     if (T.mat && nargs == 1 && is_scalar(args[0].t)) {
         if (allconst) {
             float v[16] = {0}, s = cval(g, args[0].off + (args[0].nsw ? args[0].sw[0] : 0));
-            for (int i = 0; i < T.mat; i++) v[i * T.mat + i] = s;
+            for (int i = 0; i < T.mat && i<T.vec; i++) v[i * T.vec + i] = s;
             return mkconst(g, T, v);
         }
         int a = rv(g, &args[0]), d = tmp(g, n);
-        emit(g, OP_MATDIAG, d, a, -1, -1, T.mat, 0);
+        emit(g, OP_MATDIAG, d, a, -1, -1, T.vec, T.mat);
         return mkop(T, d);
     }
     if (T.mat && nargs == 1 && args[0].t.mat) {
         int a = rv(g, &args[0]), d = tmp(g, n);
-        emit(g, OP_MATRESIZE, d, a, -1, args[0].t.mat, T.mat, 0);
+        emit(g, OP_MATRESIZE, d, a, -1, args[0].t.mat | (args[0].t.vec<<8), T.vec, T.mat);
         return mkop(T, d);
     }
     if (nargs == 1 && is_scalar(args[0].t) && n > 1) {
@@ -533,20 +550,30 @@ static Opnd builtin(G *g, const char *nm, Opnd *A, int na, int line, int *found)
         int n = tsz(g, A[0].t); int a = rv(g, &A[0]), d = tmp(g, 1);
         emit(g, nm[1] == 'n' ? OP_ANY : OP_ALL, d, a, -1, -1, n, 0); return mkop(tf(GK_BOOL, 1), d);
     }
-    if (!strncmp(nm, "texture", 7)) {
-        const char *s = nm + 7;
-        int cube = !strncmp(s, "Cube", 4);
-        int proj = strstr(s, "Proj") != NULL;
-        if (na < 2) cerr(C, line, "%s needs 2 arguments", nm);
-        int smp = rv(g, &A[0]), crd = rv(g, &A[1]);
-        int bias = -1;
-        if (na >= 3 && !strstr(s, "Grad")) bias = rv(g, &A[2]);
-        if (strstr(s, "Lod")) bias = -1;  /* no mip levels */
-        int d = tmp(g, 4);
-        if (cube) emit(g, OP_TEXCUBE, d, smp, crd, bias, 3, 0);
-        else if (proj) emit(g, OP_TEXPROJ, d, smp, crd, bias, tsz(g, A[1].t), 0);
-        else emit(g, OP_TEX, d, smp, crd, bias, 2, 0);
-        return mkop(tf(GK_FLOAT, 4), d);
+    if(!strcmp(nm,"transpose")||!strcmp(nm,"determinant")||!strcmp(nm,"inverse")){
+        if(na!=1||!A[0].t.mat)cerr(C,line,"matrix argument required");
+        GType type=A[0].t;int mode=!strcmp(nm,"transpose")?0:!strcmp(nm,"determinant")?1:2;
+        if(mode&&type.mat!=type.vec)cerr(C,line,"square matrix required");
+        int a=rv(g,&A[0]),d=tmp(g,mode==1?1:type.mat*type.vec);
+        emit(g,OP_MATRIX,d,a,-1,mode,type.vec,type.mat);
+        if(mode==1)type=tf(GK_FLOAT,1);else if(!mode){int rows=type.vec;type.vec=type.mat;type.mat=rows;}return mkop(type,d);
+    }
+    if (!strncmp(nm, "texture", 7) || !strcmp(nm, "texelFetch")) {
+        int size = !strcmp(nm, "textureSize"), fetch = !strcmp(nm, "texelFetch");
+        int lod = !strcmp(nm, "textureLod"), proj = strstr(nm, "Proj") != NULL;
+        if (na < 2 || (fetch && na != 3) || (lod && na != 3)) cerr(C,line,"invalid texture function arguments");
+        if (C->version == 300 && strcmp(nm,"texture") && !size && !fetch && !lod && strcmp(nm,"textureProj")) cerr(C,line,"unsupported ES 3.00 texture function '%s'",nm);
+        int kind = A[0].t.kind;
+        int target = kind == GK_SAMPLERCUBE ? 1 : kind == GK_SAMPLER3D ? 2 : kind == GK_SAMPLERARRAY ? 3 : 0;
+        if (kind != GK_SAMPLER2D && kind != GK_SAMPLERCUBE && kind != GK_SAMPLER3D && kind != GK_SAMPLERARRAY) cerr(C,line,"expected sampler");
+        if (fetch && target == 1) cerr(C,line,"texelFetch does not accept samplerCube");
+        if (proj && target != 0) cerr(C,line,"projective sampling currently requires sampler2D");
+        int smp = rv(g,&A[0]), crd = rv(g,&A[1]), bias = -1;
+        if (na >= 3) bias=rv(g,&A[2]);
+        if (size) bias=crd;
+        int d=tmp(g,4), mode=target | (size?16:0) | (fetch?32:0) | (lod?64:0);
+        emit(g,proj?OP_TEXPROJ:OP_TEX,d,smp,crd,bias,proj?tsz(g,A[1].t):target>=1?3:2,mode);
+        return mkop(tf(size?GK_INT:GK_FLOAT,size?(target>=2?3:2):4),d);
     }
     if (!strcmp(nm, "dFdx") || !strcmp(nm, "dFdy") || !strcmp(nm, "fwidth")) {
         float z[16] = {0};
@@ -1004,15 +1031,33 @@ static void decl_global(G *g, Node *d)
         if (find_sym(g, v->name) && find_sym(g, v->name)->depth == 0 && !(q & (Q_UNIFORM | Q_VARYING)))
             cerr(C, v->line, "'%s' : redefinition", v->name);
         if (find_sym(g, v->name) && (q & (Q_UNIFORM | Q_VARYING))) continue;
+        if (q & (Q_IN | Q_OUT)) {
+            if (C->version != 300) cerr(C, v->line, "global in/out requires #version 300 es");
+            if ((q & Q_INOUT) == Q_INOUT) cerr(C, v->line, "global inout is invalid");
+            if (C->stage == 0) q |= (q & Q_IN) ? Q_ATTRIBUTE : Q_VARYING;
+            else if (q & Q_IN) q |= Q_VARYING;
+            else {
+                if(t.kind!=GK_FLOAT||t.vec!=4||t.mat||t.arr)cerr(C,v->line,"fragment outputs must be vec4");
+                int location=(q&Q_LAYOUT)?q>>16:0;
+                if(!(q&Q_LAYOUT))while(location<4&&g->S->off_fragcolors[location]>=0)location++;
+                if(location>=4)cerr(C,v->line,"at most four fragment outputs are supported");
+                if(g->S->off_fragcolors[location]>=0)cerr(C,v->line,"overlapping fragment output locations");
+                int off=aalloc(g,4);push_sym(g,v->name,t,off,0,0);
+                g->S->off_fragcolors[location]=off;if(location==0)g->S->off_fragcolor=off;
+                continue;
+            }
+        }
         if (q & Q_ATTRIBUTE) {
             if (C->stage != 0) cerr(C, v->line, "attribute in fragment shader");
             int off = aalloc(g, tsz(g, t));
             push_sym(g, v->name, t, off, 1, 0);
             add_var(g, v->name, t, off, GS_ATTRIBUTE);
+            if (q & Q_LAYOUT) g->vars[g->nvars - 1].location = q >> 16;
         } else if (q & Q_UNIFORM) {
             int off = aalloc(g, tsz(g, t));
             push_sym(g, v->name, t, off, 1, 0);
-            export_var(g, v->name, t, off, GS_UNIFORM);
+            if(v->block_name){char nm[128];if(t.kind==GK_STRUCT)snprintf(nm,sizeof nm,"%s",v->block_name);else snprintf(nm,sizeof nm,"%s.%s",v->block_name,v->name);export_block(g,nm,t,off,v->block_name,v->block_size,v->block_offset);}
+            else export_var(g, v->name, t, off, GS_UNIFORM);
         } else if (q & Q_VARYING) {
             int off = aalloc(g, tsz(g, t));
             push_sym(g, v->name, t, off, C->stage == 1, 0);
@@ -1047,7 +1092,7 @@ static int addr_mask(int op)
 {
     switch (op) {
     case OP_MOV: case OP_SWZ: case OP_SCAT: case OP_NEG: case OP_UFN: case OP_LEN: case OP_NORM:
-    case OP_ANY: case OP_ALL: case OP_MATDIAG: case OP_MATRESIZE: return 3;
+    case OP_ANY: case OP_ALL: case OP_MATDIAG: case OP_MATRESIZE:case OP_MATRIX: return 3;
     case OP_CLAMP: case OP_MIX: case OP_SSTEP: case OP_REFRACT: case OP_FFWD: return 15;
     case OP_JMP: case OP_KILL: case OP_END: case OP_NOP: return 0;
     case OP_JZ: case OP_JNZ: return 2;
@@ -1066,14 +1111,15 @@ static int rd_width(const GOp *o, int which)   /* which: 1=a 2=b 3=c 0=d(read) *
     case OP_MOV: return which == 1 ? ((o->fl & FL_SA) ? 1 : n) : 0;
     case OP_SWZ: return which == 1 ? 4 : 0;
     case OP_SCAT: return which == 1 ? n : which == 0 ? 4 : 0;
-    case OP_MATVEC: return which == 1 ? n * n : which == 2 ? n : 0;
-    case OP_VECMAT: return which == 1 ? n : which == 2 ? n * n : 0;
-    case OP_MATMAT: return (which == 1 || which == 2) ? n * n : 0;
+    case OP_MATVEC:return which==1?n*o->fl:which==2?o->fl:0;
+    case OP_VECMAT:return which==1?o->fl:which==2?n*o->fl:0;
+    case OP_MATMAT:return which==1?n*o->c:which==2?o->c*o->fl:0;
+    case OP_MATRIX:return which==1?n*o->fl:0;
     case OP_TEX: case OP_TEXPROJ: case OP_TEXCUBE: return which == 1 ? 1 : which == 2 ? 4 : which == 3 ? 1 : 0;
     case OP_IDXLD: return which == 1 ? n * o->c : which == 2 ? 1 : 0;
     case OP_IDXST: return which == 1 ? n : which == 2 ? 1 : which == 0 ? n * o->c : 0;
     case OP_MATDIAG: return which == 1 ? 1 : 0;
-    case OP_MATRESIZE: return which == 1 ? o->c * o->c : 0;
+    case OP_MATRESIZE:return which==1?(o->c&255)*(o->c>>8):0;
     case OP_JZ: case OP_JNZ: return which == 1 ? 1 : 0;
     case OP_REFRACT: return which == 3 ? 1 : (which ? n : 0);
     case OP_CROSS: return which == 1 || which == 2 ? 3 : 0;
@@ -1112,7 +1158,8 @@ static int op_width(const GOp *o)
     switch (o->op) {
     case OP_DOT: case OP_LEN: case OP_DIST: case OP_EQ: case OP_NE: return 1;
     case OP_TEX: case OP_TEXPROJ: case OP_TEXCUBE: return 4;
-    case OP_MATMAT: return o->n * o->n;
+    case OP_MATMAT:case OP_MATDIAG:case OP_MATRESIZE:return o->n*o->fl;
+    case OP_MATRIX:return o->c==1?1:o->n*o->fl;
     case OP_CROSS: return 3;
     }
     return o->n;
@@ -1182,25 +1229,37 @@ GShader *glsl_compile(const char *src, int stage)
     Compiler *C = calloc(1, sizeof(Compiler));
     G *g = calloc(1, sizeof(G));
     S->stage = stage;
+    S->off_vertexid = S->off_instanceid = -1;
+    for(int i=0;i<4;i++)S->off_fragcolors[i]=-1;
     C->stage = stage;
     g->C = C; g->S = S;
     S->off_position = S->off_pointsize = S->off_fragcolor = S->off_fragcoord = S->off_frontfacing = S->off_pointcoord = -1;
     if (!setjmp(C->jb)) {
         TokVec toks = {0};
         glsl_preprocess(C, src, &toks);
+        S->version = C->version;
         Node *root = glsl_parse(C, &toks);
         /* builtins */
         if (stage == 0) {
             S->off_position = builtin_var(g, "gl_Position", tf(GK_FLOAT, 4), GS_BUILTIN);
             S->off_pointsize = builtin_var(g, "gl_PointSize", tf(GK_FLOAT, 1), GS_BUILTIN);
             g->init[S->off_pointsize] = 1.0f;
+            if (C->version == 300) {
+                S->off_vertexid = builtin_var(g, "gl_VertexID", tf(GK_INT, 1), GS_BUILTIN);
+                S->off_instanceid = builtin_var(g, "gl_InstanceID", tf(GK_INT, 1), GS_BUILTIN);
+                find_sym(g, "gl_VertexID")->readonly = 1;
+                find_sym(g, "gl_InstanceID")->readonly = 1;
+            }
         } else {
             S->off_fragcoord = builtin_var(g, "gl_FragCoord", tf(GK_FLOAT, 4), GS_BUILTIN);
             S->off_frontfacing = builtin_var(g, "gl_FrontFacing", tf(GK_BOOL, 1), GS_BUILTIN);
             S->off_pointcoord = builtin_var(g, "gl_PointCoord", tf(GK_FLOAT, 2), GS_BUILTIN);
-            S->off_fragcolor = builtin_var(g, "gl_FragColor", tf(GK_FLOAT, 4), GS_BUILTIN);
-            GType fd = tf(GK_FLOAT, 4); fd.arr = 1;
-            push_sym(g, "gl_FragData", fd, S->off_fragcolor, 0, 0);
+            if (C->version != 300) {
+                S->off_fragcolor = builtin_var(g, "gl_FragColor", tf(GK_FLOAT, 4), GS_BUILTIN);
+                S->off_fragcolors[0]=S->off_fragcolor;
+                GType fd = tf(GK_FLOAT, 4); fd.arr = 1;
+                push_sym(g, "gl_FragData", fd, S->off_fragcolor, 0, 0);
+            }
         }
         static const struct { const char *n; int v; } lim[] = {
             {"gl_MaxVertexAttribs",8},{"gl_MaxVertexUniformVectors",128},{"gl_MaxVaryingVectors",8},
@@ -1224,6 +1283,10 @@ GShader *glsl_compile(const char *src, int stage)
                 g->funcs[g->nfuncs++] = x;
                 if (!strcmp(x->name, "main") && x->body) mainf = x;
             } else if (x->k == S_DECL) decl_global(g, x);
+        }
+        if (stage == 1 && S->off_fragcolor < 0) {
+            /* An output-free fragment shader produces no defined color. */
+            S->off_fragcolor = aalloc(g, 4);
         }
         if (!mainf) cerr(C, 0, "missing main()");
         g->inline_depth = 1;

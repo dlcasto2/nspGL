@@ -2,13 +2,16 @@
 #ifndef SGL_H
 #define SGL_H
 #include <stdint.h>
+#include <stddef.h>
 #include "glsl.h"
 
 #define SGL_MAX_ATTRIBS 16
-#define SGL_MAX_UNITS 8
+#define SGL_MAX_UNITS 32
 
 typedef struct SGLBuffer { uint8_t *data; int size; int usage; } SGLBuffer;
 
+#define SGL_MAX_LEVELS 13
+typedef struct SGLMip { int w, h, d; uint32_t *px[6]; } SGLMip;
 typedef struct SGLTexture {
     int target;              /* 0 until bound; GL_TEXTURE_2D / CUBE_MAP */
     int w, h;
@@ -16,12 +19,23 @@ typedef struct SGLTexture {
     uint32_t *face[6];       /* cube faces */
     int fw, fh;
     int minf, magf, wraps, wrapt;
+    int wrapr, d, immutable, immutable_levels, internal_format, base_level, max_level;
+    float min_lod, max_lod;
+    SGLMip mip[SGL_MAX_LEVELS];
 } SGLTexture;
 
+typedef struct SGLSampler {
+    int minf, magf, wraps, wrapt, wrapr;
+    float min_lod, max_lod;
+} SGLSampler;
+typedef struct SGLQuery { int target, active, ready; long long start; int result; } SGLQuery;
 typedef struct SGLRenderbuffer { int w, h, format; float *depth; uint32_t *color; } SGLRenderbuffer;
 
+#define SGL_MAX_DRAW_BUFFERS 4
+typedef struct SGLAttachment { int tex, target, rb, level, layer; } SGLAttachment;
 typedef struct SGLFramebuffer {
-    int color_tex, color_tex_face, color_rb, depth_rb, stencil_rb;
+    SGLAttachment color[SGL_MAX_DRAW_BUFFERS];
+    int depth_rb, stencil_rb, read_buffer, draw_buffers[SGL_MAX_DRAW_BUFFERS];
 } SGLFramebuffer;
 
 typedef struct SGLShader { int type; char *src; int compiled, compile_ok; char *log; int deleted; } SGLShader;
@@ -33,10 +47,16 @@ typedef struct SGLUniform {
     int esize;     /* floats per element */
     int count;     /* elements (1 if not array) */
     int gltype;    /* GL type enum */
+    int block, byte_offset, array_stride, matrix_stride;
 } SGLUniform;
 
 typedef struct SGLAttrib { char name[48]; GType type; int vs_off; int loc; int gltype; } SGLAttrib;
 
+#define SGL_MAX_UBO_BINDINGS 24
+typedef struct SGLUniformBlock {char name[48];int size,binding,vs,fs;} SGLUniformBlock;
+typedef struct SGLBufferRange {int buffer,offset,size;} SGLBufferRange;
+typedef struct SGLFeedbackVarying {char name[48];int off,size,type,count;} SGLFeedbackVarying;
+typedef struct SGLTransformFeedback {SGLBufferRange ranges[4];size_t cursor[4];int active,paused,mode,program;} SGLTransformFeedback;
 typedef struct SGLProgram {
     int vs, fs;               /* attached shader ids */
     char *bind_names[SGL_MAX_ATTRIBS];
@@ -48,13 +68,22 @@ typedef struct SGLProgram {
     SGLUniform *unis; int nunis;
     int nvary;                /* floats */
     int *vary_vs, *vary_fs;   /* per float component offsets */
+    SGLUniformBlock blocks[24];int nblocks;
+    char *feedback_names[64];int feedback_count,feedback_mode,feedback_size,feedback_pending_count,feedback_pending_mode;
+    SGLFeedbackVarying feedback[64];
     int deleted;
 } SGLProgram;
 
 typedef struct SGLAttribState {
     int enabled, buffer, size, type, normalized, stride, offset;
+    unsigned divisor;
     float generic[4];
 } SGLAttribState;
+
+typedef struct SGLVertexArray {
+    SGLAttribState attr[SGL_MAX_ATTRIBS];
+    int element_buffer;
+} SGLVertexArray;
 
 typedef struct SGLObjTab { void **v; int n, cap; } SGLObjTab;
 
@@ -80,11 +109,25 @@ typedef struct SGL {
     int stencil_func, stencil_ref, stencil_mask, stencil_wmask;
 
     int array_buffer, element_buffer, program, active_unit;
+    int copy_read_buffer, copy_write_buffer, vertex_array, instance;
+    SGLVertexArray default_vao;
+    SGLObjTab vertex_arrays;
     int tex2d[SGL_MAX_UNITS], texcube[SGL_MAX_UNITS];
-    int framebuffer, renderbuffer;
+    int tex3d[SGL_MAX_UNITS], texarray[SGL_MAX_UNITS];
+    int sampler_binding[SGL_MAX_UNITS], active_query;
+    SGLObjTab samplers, queries, syncs, feedbacks;
+    SGLTransformFeedback default_feedback;
+    int feedback_binding, feedback_buffer, rasterizer_discard, active_tf_query;
+    long long feedback_primitives;
+    int pixel_pack_buffer, pixel_unpack_buffer, uniform_buffer;
+    SGLBufferRange uniform_bindings[SGL_MAX_UBO_BINDINGS];
+    int unpack_row_length, unpack_image_height, unpack_skip_pixels, unpack_skip_rows, unpack_skip_images;
+    int pack_row_length, pack_skip_pixels, pack_skip_rows;
+    int framebuffer, renderbuffer, read_framebuffer, default_draw_buffer, default_read_buffer;
     SGLAttribState attr[SGL_MAX_ATTRIBS];
     int unpack_flip_y, unpack_premul, unpack_align, pack_align;
     int error;
+    int version; /* context version, defaults to WebGL 1 */
 
     SGLObjTab buffers, textures, shaders, programs, framebuffers, renderbuffers;
 
@@ -104,6 +147,13 @@ enum {
     GL_CONSTANT_COLOR = 0x8001, GL_ONE_MINUS_CONSTANT_COLOR = 0x8002, GL_CONSTANT_ALPHA = 0x8003, GL_ONE_MINUS_CONSTANT_ALPHA = 0x8004,
     GL_FUNC_ADD = 0x8006, GL_FUNC_SUBTRACT = 0x800A, GL_FUNC_REVERSE_SUBTRACT = 0x800B,
     GL_ARRAY_BUFFER = 0x8892, GL_ELEMENT_ARRAY_BUFFER = 0x8893,
+    GL_COPY_READ_BUFFER = 0x8F36, GL_COPY_WRITE_BUFFER = 0x8F37,
+    GL_TRANSFORM_FEEDBACK_BUFFER = 0x8C8E,
+    GL_UNIFORM_BUFFER = 0x8A11,
+    GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_UNPACK_BUFFER = 0x88EC,
+    GL_TEXTURE_3D = 0x806F, GL_TEXTURE_2D_ARRAY = 0x8C1A, GL_TEXTURE_WRAP_R = 0x8072,
+    GL_RED = 0x1903, GL_RG = 0x8227, GL_R8 = 0x8229, GL_RG8 = 0x822B, GL_RGB8 = 0x8051, GL_RGBA8 = 0x8058,
+    GL_HALF_FLOAT = 0x140B,
     GL_FRONT = 0x404, GL_BACK = 0x405, GL_FRONT_AND_BACK = 0x408,
     GL_CULL_FACE = 0xB44, GL_BLEND = 0xBE2, GL_DITHER = 0xBD0, GL_STENCIL_TEST = 0xB90, GL_DEPTH_TEST = 0xB71,
     GL_SCISSOR_TEST = 0xC11, GL_POLYGON_OFFSET_FILL = 0x8037,
@@ -155,6 +205,10 @@ void sgl_tex_sub_image(SGL *g, int target, int level, int x, int y, int w, int h
 void sgl_tex_image_rgba(SGL *g, int target, int level, int w, int h, const uint8_t *rgba, int fmt);
 void sgl_copy_tex_image(SGL *g, int target, int level, int x, int y, int w, int h);
 void sgl_generate_mipmap(SGL *g, int target);
+SGLTexture *sgl_bound_texture(SGL *g, int target);
+void sgl_tex_upload(SGL *g, int target, int level, int internal_format, int x, int y, int z,
+                    int w, int h, int d, int fmt, int type, const void *data, size_t len, int sub);
+void sgl_tex_storage(SGL *g, int target, int levels, int format, int w, int h, int d);
 
 int sgl_create_shader(SGL *g, int type);
 void sgl_shader_source(SGL *g, int id, const char *src);
@@ -173,6 +227,16 @@ int sgl_get_uniform_location(SGL *g, int prog, const char *name, int *elem);
 void sgl_uniform(SGL *g, int prog, int uidx, int elem, const float *v, int nfloats);
 void sgl_get_uniform(SGL *g, int prog, int uidx, int elem, float *out, int *n);
 
+int sgl_create_vertex_array(SGL *g);
+void sgl_bind_vertex_array(SGL *g, int id);
+void sgl_delete_vertex_array(SGL *g, int id);
+void sgl_attrib_divisor(SGL *g, int index, unsigned divisor);
+SGLTransformFeedback *sgl_feedback(SGL *g);
+void sgl_draw_arrays_instanced(SGL *g, int mode, int first, int count, int instances);
+void sgl_draw_elements_instanced(SGL *g, int mode, int count, int type, int offset, int instances);
+void sgl_copy_buffer_sub_data(SGL *g, int readtarget, int writetarget, int roff, int woff, int size);
+void sgl_get_buffer_sub_data(SGL *g, int target, int offset, void *out, int size);
+
 void sgl_vertex_attrib_pointer(SGL *g, int idx, int size, int type, int norm, int stride, int offset);
 void sgl_enable_attrib(SGL *g, int idx, int en);
 void sgl_vertex_attrib(SGL *g, int idx, const float *v, int n);
@@ -184,12 +248,16 @@ void sgl_viewport(SGL *g, int x, int y, int w, int h);
 void sgl_scissor(SGL *g, int x, int y, int w, int h);
 void sgl_draw_arrays(SGL *g, int mode, int first, int count);
 void sgl_draw_elements(SGL *g, int mode, int count, int type, int offset);
+int sgl_readable(SGL *g);
 void sgl_read_pixels(SGL *g, int x, int y, int w, int h, uint8_t *out);
 
 int sgl_create_framebuffer(SGL *g);
 void sgl_delete_framebuffer(SGL *g, int id);
 void sgl_bind_framebuffer(SGL *g, int id);
 void sgl_framebuffer_texture(SGL *g, int attach, int textarget, int tex);
+void sgl_framebuffer_layer(SGL *g, int attach, int tex, int level, int layer);
+void sgl_blit_framebuffer(SGL *g, int sx0, int sy0, int sx1, int sy1, int dx0, int dy0, int dx1, int dy1, int mask, int filter);
+void sgl_clear_buffer(SGL *g, int buffer, int drawbuffer, const float *values);
 void sgl_framebuffer_renderbuffer(SGL *g, int attach, int rb);
 int sgl_check_framebuffer(SGL *g);
 int sgl_create_renderbuffer(SGL *g);

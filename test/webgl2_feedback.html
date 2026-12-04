@@ -1,0 +1,16 @@
+<!doctype html><html><body><canvas id="c" width="16" height="16"></canvas><script>
+function check(v,label){if(!v)throw new Error(label);}
+const gl=document.getElementById('c').getContext('webgl2');
+function sh(type,src){let s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);check(gl.getShaderParameter(s,gl.COMPILE_STATUS),gl.getShaderInfoLog(s));return s;}
+const vs=sh(gl.VERTEX_SHADER,'#version 300 es\nout vec2 value;void main(){value=vec2(float(gl_VertexID),float(gl_InstanceID));gl_Position=vec4(2.,2.,0.,1.);}');
+const fs=sh(gl.FRAGMENT_SHADER,'#version 300 es\nprecision mediump float;out vec4 color;void main(){color=vec4(1.);}');
+const p=gl.createProgram();gl.attachShader(p,vs);gl.attachShader(p,fs);gl.transformFeedbackVaryings(p,['value'],gl.INTERLEAVED_ATTRIBS);gl.linkProgram(p);check(gl.getProgramParameter(p,gl.LINK_STATUS),gl.getProgramInfoLog(p));gl.useProgram(p);
+check(gl.getProgramParameter(p,gl.TRANSFORM_FEEDBACK_VARYINGS)===1&&gl.getTransformFeedbackVarying(p,0).name==='value','varying reflection');
+const tf=gl.createTransformFeedback();gl.bindTransformFeedback(gl.TRANSFORM_FEEDBACK,tf);const output=gl.createBuffer();gl.bindBuffer(gl.TRANSFORM_FEEDBACK_BUFFER,output);gl.bufferData(gl.TRANSFORM_FEEDBACK_BUFFER,128,gl.DYNAMIC_DRAW);gl.bindBufferBase(gl.TRANSFORM_FEEDBACK_BUFFER,0,output);
+gl.enable(gl.RASTERIZER_DISCARD);gl.beginTransformFeedback(gl.POINTS);check(gl.getParameter(gl.TRANSFORM_FEEDBACK_ACTIVE),'active feedback');gl.drawArrays(gl.POINTS,3,2);gl.pauseTransformFeedback();check(gl.getParameter(gl.TRANSFORM_FEEDBACK_PAUSED),'paused feedback');gl.drawArrays(gl.POINTS,9,1);gl.resumeTransformFeedback();gl.drawArraysInstanced(gl.POINTS,1,1,2);gl.endTransformFeedback();
+const values=new Float32Array(8);gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER,0,values);check(values.join(',')==='3,0,4,0,1,0,1,1','captured values: '+values);
+const query=gl.createQuery();gl.beginQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN,query);gl.beginTransformFeedback(gl.TRIANGLES);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);gl.endTransformFeedback();gl.endQuery(gl.TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);check(gl.getQueryParameter(query,gl.QUERY_RESULT)===2,'captured primitive query');const strip=new Float32Array(12);gl.getBufferSubData(gl.TRANSFORM_FEEDBACK_BUFFER,0,strip);check(strip.join(',')==='0,0,1,0,2,0,2,0,1,0,3,0','strip primitive order: '+strip);
+gl.bindBufferRange(gl.TRANSFORM_FEEDBACK_BUFFER,0,output,0,8);gl.beginTransformFeedback(gl.POINTS);gl.drawArrays(gl.POINTS,0,2);check(gl.getError()===gl.INVALID_OPERATION,'capture overflow');gl.endTransformFeedback();
+gl.disable(gl.RASTERIZER_DISCARD);gl.deleteTransformFeedback(tf);check(!gl.isTransformFeedback(tf)&&gl.getParameter(gl.TRANSFORM_FEEDBACK_BINDING)===null,'feedback deletion');
+check(gl.getError()===gl.NO_ERROR,'feedback errors');console.log('WEBGL2 FEEDBACK PASS');
+</script></body></html>

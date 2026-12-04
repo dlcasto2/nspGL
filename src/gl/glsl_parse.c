@@ -39,8 +39,9 @@ static int type_of_name(Compiler *C, const char *s, GType *t)
         {"void",GK_VOID,0,0},{"float",GK_FLOAT,1,0},{"vec2",GK_FLOAT,2,0},{"vec3",GK_FLOAT,3,0},{"vec4",GK_FLOAT,4,0},
         {"int",GK_INT,1,0},{"ivec2",GK_INT,2,0},{"ivec3",GK_INT,3,0},{"ivec4",GK_INT,4,0},
         {"bool",GK_BOOL,1,0},{"bvec2",GK_BOOL,2,0},{"bvec3",GK_BOOL,3,0},{"bvec4",GK_BOOL,4,0},
-        {"mat2",GK_FLOAT,2,2},{"mat3",GK_FLOAT,3,3},{"mat4",GK_FLOAT,4,4},
-        {"sampler2D",GK_SAMPLER2D,1,0},{"samplerCube",GK_SAMPLERCUBE,1,0},{NULL,0,0,0}};
+        {"mat2",GK_FLOAT,2,2},{"mat3",GK_FLOAT,3,3},{"mat4",GK_FLOAT,4,4},{"mat2x2",GK_FLOAT,2,2},{"mat3x3",GK_FLOAT,3,3},{"mat4x4",GK_FLOAT,4,4},
+        {"mat2x3",GK_FLOAT,3,2},{"mat2x4",GK_FLOAT,4,2},{"mat3x2",GK_FLOAT,2,3},{"mat3x4",GK_FLOAT,4,3},{"mat4x2",GK_FLOAT,2,4},{"mat4x3",GK_FLOAT,3,4},
+        {"sampler2D",GK_SAMPLER2D,1,0},{"samplerCube",GK_SAMPLERCUBE,1,0},{"sampler3D",GK_SAMPLER3D,1,0},{"sampler2DArray",GK_SAMPLERARRAY,1,0},{NULL,0,0,0}};
     for (int i = 0; tab[i].n; i++)
         if (!strcmp(tab[i].n, s)) { memset(t, 0, sizeof *t); t->kind = tab[i].k; t->vec = tab[i].v; t->mat = tab[i].m; return 1; }
     for (int i = 0; i < C->nstructs; i++)
@@ -116,6 +117,20 @@ static void parse_struct(P *p, GType *out)
     memset(out, 0, sizeof *out);
     out->kind = GK_STRUCT; out->sid = C->nstructs; out->vec = 1;
     C->nstructs++;
+}
+
+int glsl_std140_align(Compiler*C,GType t)
+{
+    if(t.arr||t.mat)return 16;
+    if(t.kind==GK_STRUCT){int a=16;SDef*s=&C->structs[t.sid];for(int i=0;i<s->nf;i++){int v=glsl_std140_align(C,s->f[i].t);if(v>a)a=v;}return a;}
+    return t.vec==3?16:t.vec*4;
+}
+int glsl_std140_size(Compiler*C,GType t)
+{
+    if(t.arr){int n=t.arr;t.arr=0;int size=glsl_std140_size(C,t);return ((size+15)/16)*16*n;}
+    if(t.mat)return t.mat*16;
+    if(t.kind==GK_STRUCT){int off=0;SDef*s=&C->structs[t.sid];for(int i=0;i<s->nf;i++){int a=glsl_std140_align(C,s->f[i].t);off=(off+a-1)/a*a+glsl_std140_size(C,s->f[i].t);}int a=glsl_std140_align(C,t);return (off+a-1)/a*a;}
+    return t.vec*4;
 }
 
 /* ------------ constant int evaluation for array sizes ------------ */
@@ -290,6 +305,17 @@ static int parse_qualifiers(P *p)
     for (;;) {
         Tok *t = cur(p);
         if (t->t != TK_IDENT) break;
+        if (!strcmp(t->s, "layout")) {
+            if (p->C->version != 300) cerr(p->C, t->line, "layout requires #version 300 es");
+            p->i++; expect(p, "(");
+            if(is_id(cur(p),"std140")||is_id(cur(p),"shared")||is_id(cur(p),"packed")){p->i++;expect(p,")");continue;}
+            if (!is_id(cur(p), "location")) cerr(p->C, t->line, "unsupported layout qualifier");
+            p->i++; expect(p, "=");
+            Tok *v = cur(p);
+            if (v->t != TK_NUM || v->isfloat || v->num < 0 || v->num >= 16) cerr(p->C, t->line, "invalid layout location");
+            q |= Q_LAYOUT | ((int)v->num << 16);
+            p->i++; expect(p, ")"); continue;
+        }
         if (!strcmp(t->s, "const")) q |= Q_CONST;
         else if (!strcmp(t->s, "attribute")) q |= Q_ATTRIBUTE;
         else if (!strcmp(t->s, "uniform")) q |= Q_UNIFORM;
@@ -432,6 +458,17 @@ static Node *external(P *p)
     }
     if (is_op(t, ";")) { p->i++; return mk(p, D_PRECISION); }
     int q = parse_qualifiers(p);
+    if((q&Q_UNIFORM)&&cur(p)->t==TK_IDENT&&is_op(peekn(p,1),"{")){
+        if(p->C->version!=300)cerr(p->C,cur(p)->line,"uniform blocks require ES 3.00");
+        const char *block=cur(p)->s;
+        /* parse_struct skips the leading keyword, then consumes the name/body. */
+        p->i--;GType bt;parse_struct(p,&bt);SDef*sd=&p->C->structs[bt.sid];
+        Node*d=mk(p,S_DECL);int size=glsl_std140_size(p->C,bt);
+        if(size>16384)cerr(p->C,cur(p)->line,"uniform block exceeds 16384 bytes");
+        if(cur(p)->t==TK_IDENT){Node*v=mk(p,D_VAR);v->name=cur(p)->s;p->i++;v->ts.t=bt;v->qual=Q_UNIFORM;v->block_name=block;v->block_size=size;nl_push(&d->list,v);}
+        else{int off=0;for(int i=0;i<sd->nf;i++){Node*v=mk(p,D_VAR);v->name=sd->f[i].name;v->ts.t=sd->f[i].t;v->qual=Q_UNIFORM;v->block_name=block;v->block_size=size;int align=glsl_std140_align(p->C,v->ts.t);off=(off+align-1)/align*align;v->block_offset=off;off+=glsl_std140_size(p->C,v->ts.t);nl_push(&d->list,v);}}
+        expect(p,";");return d;
+    }
     GType ty = parse_type(p);
     if (cur(p)->t == TK_IDENT && is_op(peekn(p, 1), "(")) {
         Node *f = mk(p, D_FUNC);

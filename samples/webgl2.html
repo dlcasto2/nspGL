@@ -1,0 +1,42 @@
+<!doctype html>
+<html><body style="background:#101820;color:white">
+<h2>nspGL experimental WebGL 2</h2>
+<p>Four triangles in one instanced draw. Software rendering; partial WebGL 2.</p>
+<canvas id="view" width="240" height="120"></canvas>
+<script>
+const gl = document.getElementById('view').getContext('webgl2', {depth:false});
+if (!gl) throw new Error('WebGL 2 context unavailable');
+function shader(type, source) {
+  const s=gl.createShader(type); gl.shaderSource(s,source); gl.compileShader(s);
+  if (!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const vs=shader(gl.VERTEX_SHADER, `#version 300 es
+layout(location=0) in vec2 position;
+layout(location=1) in vec2 offset;
+out vec3 tint;
+void main() {
+  gl_Position=vec4(position+offset,0.,1.);
+  float i=float(gl_InstanceID)/3.;
+  tint=vec3(1.-i,.35+i*.5,i);
+}`);
+const fs=shader(gl.FRAGMENT_SHADER, `#version 300 es
+precision mediump float;
+in vec3 tint;
+out vec4 color;
+void main(){color=vec4(tint,1.);}`);
+const p=gl.createProgram(); gl.attachShader(p,vs); gl.attachShader(p,fs); gl.linkProgram(p);
+if (!gl.getProgramParameter(p,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+gl.useProgram(p);
+const vao=gl.createVertexArray(); gl.bindVertexArray(vao);
+const shape=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,shape);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-.18,-.6,.18,-.6,0,.6]),gl.STATIC_DRAW);
+gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0); gl.enableVertexAttribArray(0);
+const shifts=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,shifts);
+gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-.75,0,-.25,0,.25,0,.75,0]),gl.STATIC_DRAW);
+gl.vertexAttribPointer(1,2,gl.FLOAT,false,0,0); gl.enableVertexAttribArray(1); gl.vertexAttribDivisor(1,1);
+gl.clearColor(.02,.04,.07,1); gl.clear(gl.COLOR_BUFFER_BIT);
+gl.drawArraysInstanced(gl.TRIANGLES,0,3,4);
+if(gl.getError()!==gl.NO_ERROR) throw new Error('Instanced draw failed');
+console.log('WebGL2 instancing demo ready');
+</script></body></html>
